@@ -1,6 +1,6 @@
 ﻿/*
 Technitium DNS Server
-Copyright (C) 2022  Shreyas Zare (shreyas@technitium.com)
+Copyright (C) 2026  Shreyas Zare (shreyas@technitium.com)
 
 This program is free software: you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
@@ -18,27 +18,30 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 */
 
 using DnsServerCore.ApplicationCommon;
-using Newtonsoft.Json;
 using System;
-using System.Collections.Generic;
 using System.IO;
 using System.Net;
+using System.Text.Json;
 using System.Threading.Tasks;
+using TechnitiumLibrary;
 using TechnitiumLibrary.Net;
 using TechnitiumLibrary.Net.Dns;
 using TechnitiumLibrary.Net.Dns.ResourceRecords;
 
 namespace DropRequests
 {
-    public class App : IDnsApplication, IDnsRequestController
+    public sealed class App : IDnsApplication, IDnsRequestController
     {
         #region variables
 
+        readonly static JsonDocumentOptions _jsonParseOptions = new JsonDocumentOptions() { CommentHandling = JsonCommentHandling.Skip };
+
         bool _enableBlocking;
         bool _dropMalformedRequests;
-        IReadOnlyList<NetworkAddress> _allowedNetworks;
-        IReadOnlyList<NetworkAddress> _blockedNetworks;
-        IReadOnlyList<BlockedQuestion> _blockedQuestions;
+        NetworkAddress[] _allowedNetworks = [];
+        NetworkAddress[] _blockedNetworks = [];
+        EndPoint[] _allowedLocalEndPoints = [];
+        BlockedQuestion[] _blockedQuestions = [];
 
         #endregion
 
@@ -53,68 +56,51 @@ namespace DropRequests
 
         #region public
 
-        public async Task InitializeAsync(IDnsServer dnsServer, string config)
+        public async Task InitializeAsync(IDnsServer dnsServer, string? config)
         {
-            dynamic jsonConfig = JsonConvert.DeserializeObject(config);
+            if (config is null)
+                throw new InvalidOperationException();
 
-            _enableBlocking = jsonConfig.enableBlocking.Value;
+            using JsonDocument jsonDocument = JsonDocument.Parse(config, _jsonParseOptions);
+            JsonElement jsonConfig = jsonDocument.RootElement;
 
-            if (jsonConfig.dropMalformedRequests is null)
+            _enableBlocking = jsonConfig.GetProperty("enableBlocking").GetBoolean();
+
+            if (jsonConfig.TryGetProperty("dropMalformedRequests", out JsonElement jsonDropMalformedRequests))
+                _dropMalformedRequests = jsonDropMalformedRequests.GetBoolean();
+            else
                 _dropMalformedRequests = false;
-            else
-                _dropMalformedRequests = jsonConfig.dropMalformedRequests.Value;
 
-            if (jsonConfig.allowedNetworks is null)
-            {
-                _allowedNetworks = Array.Empty<NetworkAddress>();
-            }
-            else
-            {
-                List<NetworkAddress> allowedNetworks = new List<NetworkAddress>();
-
-                foreach (dynamic allowedNetwork in jsonConfig.allowedNetworks)
-                {
-                    allowedNetworks.Add(NetworkAddress.Parse(allowedNetwork.Value));
-                }
-
+            if (jsonConfig.TryReadArray("allowedNetworks", NetworkAddress.Parse, out NetworkAddress[]? allowedNetworks) && (allowedNetworks is not null))
                 _allowedNetworks = allowedNetworks;
-            }
-
-            if (jsonConfig.blockedNetworks is null)
-            {
-                _blockedNetworks = Array.Empty<NetworkAddress>();
-            }
             else
-            {
-                List<NetworkAddress> blockedNetworks = new List<NetworkAddress>();
+                _allowedNetworks = [];
 
-                foreach (dynamic blockedNetwork in jsonConfig.blockedNetworks)
-                {
-                    blockedNetworks.Add(NetworkAddress.Parse(blockedNetwork.Value));
-                }
-
+            if (jsonConfig.TryReadArray("blockedNetworks", NetworkAddress.Parse, out NetworkAddress[]? blockedNetworks) && (blockedNetworks is not null))
                 _blockedNetworks = blockedNetworks;
-            }
-
-            if (jsonConfig.blockedQuestions is null)
-            {
-                _blockedQuestions = Array.Empty<BlockedQuestion>();
-            }
             else
-            {
-                List<BlockedQuestion> blockedQuestions = new List<BlockedQuestion>();
+                _blockedNetworks = [];
 
-                foreach (dynamic blockedQuestion in jsonConfig.blockedQuestions)
-                {
-                    blockedQuestions.Add(new BlockedQuestion(blockedQuestion));
-                }
+            if (jsonConfig.TryReadArray("allowedLocalEndPoints", EndPointExtensions.Parse, out EndPoint[]? allowedLocalEndPoints) && (allowedLocalEndPoints is not null))
+                _allowedLocalEndPoints = allowedLocalEndPoints;
+            else
+                _allowedLocalEndPoints = [];
 
+            if (jsonConfig.TryReadArray("blockedQuestions", delegate (JsonElement blockedQuestion) { return new BlockedQuestion(blockedQuestion); }, out BlockedQuestion[]? blockedQuestions) && (blockedQuestions is not null))
                 _blockedQuestions = blockedQuestions;
-            }
+            else
+                _blockedQuestions = [];
 
-            if (jsonConfig.dropMalformedRequests is null)
+            if (!jsonConfig.TryGetProperty("dropMalformedRequests", out _))
             {
                 config = config.Replace("\"allowedNetworks\"", "\"dropMalformedRequests\": false,\r\n  \"allowedNetworks\"");
+
+                await File.WriteAllTextAsync(Path.Combine(dnsServer.ApplicationFolder, "dnsApp.config"), config);
+            }
+
+            if (!jsonConfig.TryGetProperty("allowedLocalEndPoints", out _))
+            {
+                config = config.Replace("\"blockedQuestions\"", "\"allowedLocalEndPoints\": [\r\n    //when configured, will allow only requests coming via listed DNS server local end points and drop from any other DNS server local end point.\r\n    //intended to be used with services like DoT/DoH/DoQ\r\n  ],\r\n  \"blockedQuestions\"");
 
                 await File.WriteAllTextAsync(Path.Combine(dnsServer.ApplicationFolder, "dnsApp.config"), config);
             }
@@ -125,8 +111,14 @@ namespace DropRequests
             if (!_enableBlocking)
                 return Task.FromResult(DnsRequestControllerAction.Allow);
 
-            if (_dropMalformedRequests && (request.ParsingException is not null))
-                return Task.FromResult(DnsRequestControllerAction.DropSilently);
+            if (_dropMalformedRequests)
+            {
+                if (request.ParsingException is not null)
+                    return Task.FromResult(DnsRequestControllerAction.DropSilently);
+
+                if (request.Question.Count != 1)
+                    return Task.FromResult(DnsRequestControllerAction.DropSilently);
+            }
 
             IPAddress remoteIp = remoteEP.Address;
 
@@ -142,15 +134,62 @@ namespace DropRequests
                     return Task.FromResult(DnsRequestControllerAction.DropSilently);
             }
 
-            if (request.Question.Count != 1)
-                return Task.FromResult(DnsRequestControllerAction.DropSilently);
-
-            DnsQuestionRecord requestQuestion = request.Question[0];
-
-            foreach (BlockedQuestion blockedQuestion in _blockedQuestions)
+            if (_allowedLocalEndPoints.Length > 0)
             {
-                if (blockedQuestion.Matches(requestQuestion))
-                    return Task.FromResult(DnsRequestControllerAction.DropSilently);
+                if ((request.Metadata is not null) && (request.Metadata.NameServer is not null))
+                {
+                    Uri requestLocalUriEP = request.Metadata.NameServer.DoHEndPoint;
+                    if (requestLocalUriEP is not null)
+                    {
+                        foreach (EndPoint localEP in _allowedLocalEndPoints)
+                        {
+                            if (localEP is DomainEndPoint ep)
+                            {
+                                if (((ep.Port == 0) || (ep.Port == requestLocalUriEP.Port)) && ep.Address.Equals(requestLocalUriEP.Host, StringComparison.OrdinalIgnoreCase))
+                                    return Task.FromResult(DnsRequestControllerAction.Allow);
+                            }
+                        }
+                    }
+
+                    DomainEndPoint requestLocalDomainEP = request.Metadata.NameServer.DomainEndPoint;
+                    if (requestLocalDomainEP is not null)
+                    {
+                        foreach (EndPoint localEP in _allowedLocalEndPoints)
+                        {
+                            if (localEP is DomainEndPoint ep)
+                            {
+                                if (((ep.Port == 0) || (ep.Port == requestLocalDomainEP.Port)) && ep.Address.Equals(requestLocalDomainEP.Address, StringComparison.OrdinalIgnoreCase))
+                                    return Task.FromResult(DnsRequestControllerAction.Allow);
+                            }
+                        }
+                    }
+
+                    IPEndPoint requestLocalEP = request.Metadata.NameServer.IPEndPoint;
+                    if (requestLocalEP is not null)
+                    {
+                        foreach (EndPoint localEP in _allowedLocalEndPoints)
+                        {
+                            if (localEP is IPEndPoint ep)
+                            {
+                                if (((ep.Port == 0) || (ep.Port == requestLocalEP.Port)) && ep.Address.Equals(requestLocalEP.Address))
+                                    return Task.FromResult(DnsRequestControllerAction.Allow);
+                            }
+                        }
+                    }
+                }
+
+                return Task.FromResult(DnsRequestControllerAction.DropSilently);
+            }
+
+            if (request.Question.Count > 0)
+            {
+                DnsQuestionRecord requestQuestion = request.Question[0];
+
+                foreach (BlockedQuestion blockedQuestion in _blockedQuestions)
+                {
+                    if (blockedQuestion.Matches(requestQuestion))
+                        return Task.FromResult(DnsRequestControllerAction.DropSilently);
+                }
             }
 
             return Task.FromResult(DnsRequestControllerAction.Allow);
@@ -169,7 +208,7 @@ namespace DropRequests
         {
             #region variables
 
-            readonly string _name;
+            readonly string? _name;
             readonly bool _blockZone;
             readonly DnsResourceRecordType _type;
 
@@ -177,20 +216,25 @@ namespace DropRequests
 
             #region constructor
 
-            public BlockedQuestion(dynamic jsonQuestion)
+            public BlockedQuestion(JsonElement jsonQuestion)
             {
-                _name = jsonQuestion.name?.Value;
-                if (_name is not null)
-                    _name = _name.TrimEnd('.');
+                if (jsonQuestion.TryGetProperty("name", out JsonElement jsonName))
+                    _name = jsonName.ToString().TrimEnd('.');
 
-                if (jsonQuestion.blockZone is not null)
-                    _blockZone = jsonQuestion.blockZone.Value;
+                if (jsonQuestion.TryGetProperty("blockZone", out JsonElement jsonBlockZone))
+                    _blockZone = jsonBlockZone.GetBoolean();
 
-                string strType = jsonQuestion.type?.Value;
-                if (!string.IsNullOrEmpty(strType) && Enum.TryParse(strType, true, out DnsResourceRecordType type))
+                if (jsonQuestion.TryGetProperty("type", out JsonElement jsonType))
+                {
+                    if (!Enum.TryParse(jsonType.GetString(), true, out DnsResourceRecordType type))
+                        throw new NotSupportedException("DNS record type is not supported: " + jsonType.GetString());
+
                     _type = type;
+                }
                 else
+                {
                     _type = DnsResourceRecordType.Unknown;
+                }
             }
 
             #endregion

@@ -1,3 +1,5 @@
+#define DOTNET_VERSION "10.0.13"
+
 [Setup]
 MinVersion=6.1sp1
 
@@ -305,12 +307,24 @@ end;
 
 
 { Check if dotnet is installed }
+function IsAspDotNetInstalled: Boolean;
+var
+  ResultCode: Integer;
+begin
+  Result := false;
+  Exec('cmd.exe', '/c dotnet --list-runtimes | find /n "Microsoft.AspNetCore.App {#DOTNET_VERSION}"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  if ResultCode = 0 then 
+  begin 
+    Result := true;
+  end;
+end;
+
 function IsDotNetDesktopInstalled: Boolean;
 var
   ResultCode: Integer;
 begin
   Result := false;
-  Exec('cmd.exe', '/c dotnet --list-runtimes | find /n "Microsoft.WindowsDesktop.App 6.0.6"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('cmd.exe', '/c dotnet --list-runtimes | find /n "Microsoft.WindowsDesktop.App {#DOTNET_VERSION}"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   if ResultCode = 0 then 
   begin 
     Result := true;
@@ -320,12 +334,21 @@ end;
 { if dotnet is not installed then add it for download }
 procedure CheckDotnetDependency;
 begin
+  if not IsAspDotNetInstalled then
+  begin
+    AddDependency('aspdotnet' + GetArchitectureSuffix + '.exe',
+      '/lcid ' + IntToStr(GetUILanguage) + ' /passive /norestart',
+      'ASP.NET Core Runtime {#DOTNET_VERSION}' + GetArchitectureTitle,
+      GetString('https://builds.dotnet.microsoft.com/dotnet/aspnetcore/Runtime/{#DOTNET_VERSION}/aspnetcore-runtime-{#DOTNET_VERSION}-win-x86.exe', 'https://builds.dotnet.microsoft.com/dotnet/aspnetcore/Runtime/{#DOTNET_VERSION}/aspnetcore-runtime-{#DOTNET_VERSION}-win-x64.exe'),
+      '', False, False, False);
+  end;
+
   if not IsDotNetDesktopInstalled then
   begin
-    AddDependency('dotnet60desktop' + GetArchitectureSuffix + '.exe',
+    AddDependency('dotnetdesktop' + GetArchitectureSuffix + '.exe',
       '/lcid ' + IntToStr(GetUILanguage) + ' /passive /norestart',
-      '.NET Desktop Runtime 6.0.6' + GetArchitectureTitle,
-      GetString('https://download.visualstudio.microsoft.com/download/pr/cc04076c-d188-4c20-9b4f-89be06f1a39c/32da746ef46fbeedb4f609b67cb451c3/windowsdesktop-runtime-6.0.6-win-x86.exe', 'https://download.visualstudio.microsoft.com/download/pr/9d6b6b34-44b5-4cf4-b924-79a00deb9795/2f17c30bdf42b6a8950a8552438cf8c1/windowsdesktop-runtime-6.0.6-win-x64.exe'),
+      '.NET Desktop Runtime {#DOTNET_VERSION}' + GetArchitectureTitle,
+      GetString('https://builds.dotnet.microsoft.com/dotnet/WindowsDesktop/{#DOTNET_VERSION}/windowsdesktop-runtime-{#DOTNET_VERSION}-win-x86.exe', 'https://builds.dotnet.microsoft.com/dotnet/WindowsDesktop/{#DOTNET_VERSION}/windowsdesktop-runtime-{#DOTNET_VERSION}-win-x64.exe'),
       '', False, False, False);
   end;
 end;

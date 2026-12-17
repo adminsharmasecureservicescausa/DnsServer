@@ -1,6 +1,6 @@
 ﻿/*
 Technitium DNS Server
-Copyright (C) 2022  Shreyas Zare (shreyas@technitium.com)
+Copyright (C) 2025  Shreyas Zare (shreyas@technitium.com)
 
 This program is free software: you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
@@ -17,6 +17,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 */
 
+using DnsServerCore.Dns.ZoneManagers;
 using DnsServerCore.Dns.Zones;
 using System;
 using System.Collections.Generic;
@@ -27,6 +28,12 @@ namespace DnsServerCore.Dns.Trees
 {
     class AuthZoneTree : ZoneTree<AuthZoneNode, SubDomainZone, ApexZone>
     {
+        #region variables
+
+        static readonly char[] _starPeriodTrimChars = new char[] { '*', '.' };
+
+        #endregion
+
         #region private
 
         private static Node GetPreviousSubDomainZoneNode(byte[] key, Node currentNode, int baseDepth)
@@ -312,6 +319,14 @@ namespace DnsServerCore.Dns.Trees
 
         private static bool SubDomainExists(byte[] key, Node currentNode)
         {
+            Node[] children = currentNode.Children;
+            if (children is not null)
+            {
+                Node child = Volatile.Read(ref children[1]); //[*]
+                if (child is not null)
+                    return true; //wildcard exists so subdomain name exists: RFC 4592 section 4.9
+            }
+
             Node nextSubDomain = GetNextSubDomainZoneNode(key, currentNode, currentNode.Depth);
             if (nextSubDomain is null)
                 return false;
@@ -334,6 +349,43 @@ namespace DnsServerCore.Dns.Trees
             }
 
             return null;
+        }
+
+        private void RemoveAllSubDomains(string domain, Node currentNode)
+        {
+            //remove all sub domains under current zone
+            Node current = currentNode;
+            byte[] currentKey = ConvertToByteKey(domain);
+
+            do
+            {
+                current = GetNextSubDomainZoneNode(currentKey, current, currentNode.Depth);
+                if (current is null)
+                    break;
+
+                NodeValue v = current.Value;
+                if (v is not null)
+                {
+                    AuthZoneNode z = v.Value;
+                    if (z is not null)
+                    {
+                        if (z.ApexZone is null)
+                        {
+                            //no apex zone at this node; remove complete zone node
+                            current.RemoveNodeValue(v.Key, out _); //remove node value
+                            current.CleanThisBranch();
+                        }
+                        else
+                        {
+                            //apex node exists; remove parent size sub domain
+                            z.TryRemove(out SubDomainZone _);
+                        }
+                    }
+
+                    currentKey = v.Key;
+                }
+            }
+            while (true);
         }
 
         #endregion
@@ -441,45 +493,14 @@ namespace DnsServerCore.Dns.Trees
                 }
             }
 
-            //remove all sub domains under current zone
-            Node current = currentNode;
-            byte[] currentKey = ConvertToByteKey(domain);
-
-            do
-            {
-                current = GetNextSubDomainZoneNode(currentKey, current, currentNode.Depth);
-                if (current is null)
-                    break;
-
-                NodeValue v = current.Value;
-                if (v is not null)
-                {
-                    AuthZoneNode z = v.Value;
-                    if (z is not null)
-                    {
-                        if (z.ApexZone is null)
-                        {
-                            //no apex zone at this node; remove complete zone node
-                            current.RemoveNodeValue(v.Key, out _); //remove node value
-                            current.CleanThisBranch();
-                        }
-                        else
-                        {
-                            //apex node exists; remove parent size sub domain
-                            z.TryRemove(out SubDomainZone _);
-                        }
-                    }
-
-                    currentKey = v.Key;
-                }
-            }
-            while (true);
+            //remove all sub domains under current apex zone
+            RemoveAllSubDomains(domain, currentNode);
 
             currentNode.CleanThisBranch();
             return true;
         }
 
-        public bool TryRemove(string domain, out SubDomainZone subDomainZone)
+        public bool TryRemove(string domain, out SubDomainZone subDomainZone, bool removeAllSubDomains = false)
         {
             if (!TryGet(domain, out AuthZoneNode zoneNode, out Node currentNode) || (zoneNode.ParentSideZone is null))
             {
@@ -508,6 +529,9 @@ namespace DnsServerCore.Dns.Trees
                 }
             }
 
+            if (removeAllSubDomains)
+                RemoveAllSubDomains(domain, currentNode); //remove all sub domains under current subdomain zone
+
             currentNode.CleanThisBranch();
             return true;
         }
@@ -517,7 +541,7 @@ namespace DnsServerCore.Dns.Trees
             throw new InvalidOperationException();
         }
 
-        public IReadOnlyList<AuthZone> GetZoneWithSubDomainZones(string zoneName)
+        public IReadOnlyList<AuthZone> GetApexZoneWithSubDomainZones(string zoneName)
         {
             List<AuthZone> zones = new List<AuthZone>();
 
@@ -533,6 +557,50 @@ namespace DnsServerCore.Dns.Trees
                     if (apexZone is not null)
                     {
                         zones.Add(apexZone);
+
+                        Node current = currentNode;
+                        byte[] currentKey = key;
+
+                        do
+                        {
+                            current = GetNextSubDomainZoneNode(currentKey, current, currentNode.Depth);
+                            if (current is null)
+                                break;
+
+                            NodeValue value = current.Value;
+                            if (value is not null)
+                            {
+                                authZoneNode = value.Value;
+                                if (authZoneNode is not null)
+                                    zones.Add(authZoneNode.ParentSideZone);
+
+                                currentKey = value.Key;
+                            }
+                        }
+                        while (true);
+                    }
+                }
+            }
+
+            return zones;
+        }
+
+        public IReadOnlyList<AuthZone> GetSubDomainZoneWithSubDomainZones(string domain)
+        {
+            List<AuthZone> zones = new List<AuthZone>();
+
+            byte[] key = ConvertToByteKey(domain);
+
+            NodeValue nodeValue = _root.FindNodeValue(key, out Node currentNode);
+            if (nodeValue is not null)
+            {
+                AuthZoneNode authZoneNode = nodeValue.Value;
+                if (authZoneNode is not null)
+                {
+                    SubDomainZone subDomainZone = authZoneNode.ParentSideZone;
+                    if (subDomainZone is not null)
+                    {
+                        zones.Add(subDomainZone);
 
                         Node current = currentNode;
                         byte[] currentKey = key;
@@ -594,6 +662,14 @@ namespace DnsServerCore.Dns.Trees
             return null;
         }
 
+        public ApexZone GetApexZone(string zoneName)
+        {
+            if (TryGet(zoneName, out AuthZoneNode authZoneNode))
+                return authZoneNode.ApexZone;
+
+            return null;
+        }
+
         public AuthZone FindZone(string domain, out SubDomainZone closest, out SubDomainZone delegation, out ApexZone authority, out bool hasSubDomains)
         {
             byte[] key = ConvertToByteKey(domain);
@@ -642,7 +718,11 @@ namespace DnsServerCore.Dns.Trees
                     SubDomainZone subDomainZone = authZoneNode.ParentSideZone;
 
                     zone = subDomainZone;
-                    closest = closestSubDomain;
+
+                    if (zone == closestSubDomain)
+                        closest = null;
+                    else
+                        closest = closestSubDomain;
 
                     if (closestDelegation is not null)
                         delegation = closestDelegation;
@@ -654,7 +734,24 @@ namespace DnsServerCore.Dns.Trees
                     authority = closestAuthority;
                 }
 
-                hasSubDomains = false; //since zone is found, it does not matter if subdomain exists or not
+                if (zone.Disabled)
+                {
+                    if ((closestSubDomainNode is not null) && !closestSubDomainNode.HasChildren)
+                    {
+                        //closest sub domain node does not have any children so no sub domains
+                        hasSubDomains = false;
+                    }
+                    else
+                    {
+                        //check if current node has sub domains
+                        hasSubDomains = SubDomainExists(key, currentNode);
+                    }
+                }
+                else
+                {
+                    //since zone is found, it does not matter if subdomain exists or not
+                    hasSubDomains = false;
+                }
 
                 return zone;
             }
@@ -734,46 +831,25 @@ namespace DnsServerCore.Dns.Trees
             return null;
         }
 
-        public bool SubDomainExists(string zoneName, string domain)
+        public bool SubDomainExistsFor(string zoneName, string domain)
         {
             AuthZone nextAuthZone = FindNextSubDomainZone(zoneName, domain);
             if (nextAuthZone is null)
                 return false;
 
-            return nextAuthZone.Name.EndsWith("." + domain);
+            return nextAuthZone.Name.EndsWith("." + domain, StringComparison.OrdinalIgnoreCase);
         }
+
+        #endregion
+
+        #region DNSSEC
 
         public IReadOnlyList<DnsResourceRecord> FindNSecProofOfNonExistenceNxDomain(string domain, bool isWildcardAnswer)
         {
             List<DnsResourceRecord> nsecRecords = new List<DnsResourceRecord>(2 * 2);
 
-            void AddProofOfCoverFor(string domain)
-            {
-                byte[] key = ConvertToByteKey(domain);
-
-                AuthZoneNode authZoneNode = FindZoneNode(key, false, out Node currentNode, out _, out Node closestAuthorityNode, out _, out _, out ApexZone closestAuthority);
-                if (authZoneNode is not null)
-                    throw new InvalidOperationException(); //domain exists! cannot prove non-existence
-
-                Node previousNode = GetPreviousSubDomainZoneNode(key, currentNode, closestAuthorityNode.Depth);
-                if (previousNode is not null)
-                {
-                    AuthZone authZone = GetAuthZoneFromNode(previousNode, closestAuthority.Name);
-                    if (authZone is not null)
-                    {
-                        IReadOnlyList<DnsResourceRecord> proofOfCoverRecords = authZone.QueryRecords(DnsResourceRecordType.NSEC, true);
-
-                        foreach (DnsResourceRecord proofOfCoverRecord in proofOfCoverRecords)
-                        {
-                            if (!nsecRecords.Contains(proofOfCoverRecord))
-                                nsecRecords.Add(proofOfCoverRecord);
-                        }
-                    }
-                }
-            }
-
             //add proof of cover for domain
-            AddProofOfCoverFor(domain);
+            NSecAddProofOfCoverFor(domain, nsecRecords);
 
             if (isWildcardAnswer)
                 return nsecRecords;
@@ -787,7 +863,7 @@ namespace DnsServerCore.Dns.Trees
                 string wildcardName = DnsNSECRecordData.GetWildcardFor(nsecRecord, domain);
 
                 if (!DnsNSECRecordData.IsDomainCovered(nsecRecord.Name, nsec.NextDomainName, wildcardName))
-                    AddProofOfCoverFor(wildcardName);
+                    NSecAddProofOfCoverFor(wildcardName, nsecRecords);
             }
 
             return nsecRecords;
@@ -797,88 +873,21 @@ namespace DnsServerCore.Dns.Trees
         {
             List<DnsResourceRecord> nsec3Records = new List<DnsResourceRecord>(3 * 2);
 
-            void AddProofOfCoverFor(string hashedOwnerName, string zoneName)
-            {
-                //find previous NSEC3 for the hashed owner name
-                IReadOnlyList<DnsResourceRecord> proofOfCoverRecords = null;
-                string currentOwnerName = hashedOwnerName;
-
-                while (true)
-                {
-                    AuthZone previousNSec3Zone = FindPreviousSubDomainZone(zoneName, currentOwnerName);
-                    if (previousNSec3Zone is null)
-                        break;
-
-                    IReadOnlyList<DnsResourceRecord> previousNSec3Records = previousNSec3Zone.QueryRecords(DnsResourceRecordType.NSEC3, true);
-                    if (previousNSec3Records.Count > 0)
-                    {
-                        proofOfCoverRecords = previousNSec3Records;
-                        break;
-                    }
-
-                    currentOwnerName = previousNSec3Zone.Name;
-                }
-
-                if (proofOfCoverRecords is null)
-                {
-                    //didnt find previous NSEC3; find the last NSEC3
-                    currentOwnerName = hashedOwnerName;
-
-                    while (true)
-                    {
-                        AuthZone nextNSec3Zone = GetAuthZone(zoneName, currentOwnerName);
-                        if (nextNSec3Zone is null)
-                        {
-                            nextNSec3Zone = FindNextSubDomainZone(zoneName, currentOwnerName);
-                            if (nextNSec3Zone is null)
-                                break;
-                        }
-
-                        IReadOnlyList<DnsResourceRecord> nextNSec3Records = nextNSec3Zone.QueryRecords(DnsResourceRecordType.NSEC3, true);
-                        if (nextNSec3Records.Count > 0)
-                        {
-                            proofOfCoverRecords = nextNSec3Records;
-                            DnsResourceRecord previousNSec3Record = nextNSec3Records[0];
-
-                            string nextHashedOwnerNameString = (previousNSec3Record.RDATA as DnsNSEC3RecordData).NextHashedOwnerName + (zoneName.Length > 0 ? "." + zoneName : "");
-                            if (DnsNSECRecordData.CanonicalComparison(previousNSec3Record.Name, nextHashedOwnerNameString) >= 0)
-                                break; //found last NSEC3
-
-                            //jump to next hashed owner
-                            currentOwnerName = nextHashedOwnerNameString;
-                        }
-                        else
-                        {
-                            currentOwnerName = nextNSec3Zone.Name;
-                        }
-                    }
-                }
-
-                if (proofOfCoverRecords is null)
-                    throw new InvalidOperationException();
-
-                foreach (DnsResourceRecord proofOfCoverRecord in proofOfCoverRecords)
-                {
-                    if (!nsec3Records.Contains(proofOfCoverRecord))
-                        nsec3Records.Add(proofOfCoverRecord);
-                }
-            }
-
             byte[] key = ConvertToByteKey(domain);
             string closestEncloser;
 
             AuthZoneNode authZoneNode = FindZoneNode(key, isWildcardAnswer, out _, out _, out _, out SubDomainZone closestSubDomain, out _, out ApexZone closestAuthority);
             if (authZoneNode is not null)
             {
-                if (isWildcardAnswer && (closestSubDomain is not null) && closestSubDomain.Name.Contains('*'))
+                if (isWildcardAnswer && (closestSubDomain is not null) && closestSubDomain.Name.StartsWith('*'))
                 {
-                    closestEncloser = closestSubDomain.Name.TrimStart(new char[] { '*', '.' });
+                    closestEncloser = closestSubDomain.Name.TrimStart(_starPeriodTrimChars);
                 }
                 else
                 {
                     //subdomain that contains only NSEC3 record does not really exists: RFC5155 section 7.2.8    
                     if ((authZoneNode.ApexZone is not null) || ((authZoneNode.ParentSideZone is not null) && !authZoneNode.ParentSideZone.HasOnlyNSec3Records()))
-                        throw new InvalidOperationException(); //domain exists! cannot prove non-existence
+                        throw new InvalidOperationException($"Cannot prove non-existence: The domain name '{domain}' exists and probably got added just now."); //domain exists! cannot prove non-existence
 
                     //continue to prove non-existence of this nsec3 owner name
                     closestEncloser = closestAuthority.Name;
@@ -925,7 +934,7 @@ namespace DnsServerCore.Dns.Trees
             if (isWildcardAnswer)
             {
                 //add proof of cover for the domain to prove non-existence (wildcard)
-                AddProofOfCoverFor(hashedNextCloserName, closestAuthority.Name);
+                NSec3AddProofOfCoverFor(hashedNextCloserName, closestAuthority.Name, nsec3Records);
             }
             else
             {
@@ -947,35 +956,76 @@ namespace DnsServerCore.Dns.Trees
 
                 //add proof of cover for the next closer name
                 if (!DnsNSECRecordData.IsDomainCovered(closestEncloserProofRecord.Name, closestEncloserProof.NextHashedOwnerName + (closestAuthority.Name.Length > 0 ? "." + closestAuthority.Name : ""), hashedNextCloserName))
-                    AddProofOfCoverFor(hashedNextCloserName, closestAuthority.Name);
+                    NSec3AddProofOfCoverFor(hashedNextCloserName, closestAuthority.Name, nsec3Records);
 
                 //add proof of cover to prove that a wildcard expansion was not possible
                 string wildcardDomain = closestEncloser.Length > 0 ? "*." + closestEncloser : "*";
                 string hashedWildcardDomainName = nsec3Param.ComputeHashedOwnerNameBase32HexString(wildcardDomain) + (closestAuthority.Name.Length > 0 ? "." + closestAuthority.Name : "");
 
                 if (!DnsNSECRecordData.IsDomainCovered(closestEncloserProofRecord.Name, closestEncloserProof.NextHashedOwnerName + (closestAuthority.Name.Length > 0 ? "." + closestAuthority.Name : ""), hashedWildcardDomainName))
-                    AddProofOfCoverFor(hashedWildcardDomainName, closestAuthority.Name);
+                    NSec3AddProofOfCoverFor(hashedWildcardDomainName, closestAuthority.Name, nsec3Records);
             }
 
             return nsec3Records;
         }
 
-        public IReadOnlyList<DnsResourceRecord> FindNSecProofOfNonExistenceNoData(AuthZone zone)
+        public IReadOnlyList<DnsResourceRecord> FindNSecProofOfNonExistenceNoData(string domain, AuthZone zone)
         {
-            IReadOnlyList<DnsResourceRecord> nsecRecords = zone.QueryRecords(DnsResourceRecordType.NSEC, true);
-            if (nsecRecords.Count == 0)
+            List<DnsResourceRecord> nsecRecords = null;
+
+            if (zone.Name.StartsWith("*.", StringComparison.Ordinal) || zone.Name.Equals('*'))
+            {
+                //for wildcard case, we need to add proof of cover since validator wont be able to match qname to the NO DATA NSEC record
+                nsecRecords = new List<DnsResourceRecord>(4);
+
+                NSecAddProofOfCoverFor(domain, nsecRecords);
+            }
+
+            IReadOnlyList<DnsResourceRecord> nsecRecordsNoData = zone.QueryRecords(DnsResourceRecordType.NSEC, true);
+            if (nsecRecordsNoData.Count == 0)
                 throw new InvalidOperationException("Zone does not have NSEC deployed correctly.");
+
+            if (nsecRecords is null)
+                return nsecRecordsNoData;
+
+            foreach (DnsResourceRecord nsecRecord in nsecRecordsNoData)
+            {
+                if (!nsecRecords.Contains(nsecRecord))
+                    nsecRecords.Add(nsecRecord);
+            }
 
             return nsecRecords;
         }
 
-        public IReadOnlyList<DnsResourceRecord> FindNSec3ProofOfNonExistenceNoData(AuthZone zone, ApexZone apexZone)
+        public IReadOnlyList<DnsResourceRecord> FindNSec3ProofOfNonExistenceNoData(string domain, AuthZone zone, ApexZone apexZone)
         {
             IReadOnlyList<DnsResourceRecord> nsec3ParamRecords = apexZone.GetRecords(DnsResourceRecordType.NSEC3PARAM);
             if (nsec3ParamRecords.Count == 0)
                 throw new InvalidOperationException("Zone does not have NSEC3 deployed.");
 
             DnsNSEC3PARAMRecordData nsec3Param = nsec3ParamRecords[0].RDATA as DnsNSEC3PARAMRecordData;
+            List<DnsResourceRecord> nsec3Records = null;
+
+            if (zone.Name.StartsWith("*.", StringComparison.Ordinal) || zone.Name.Equals('*'))
+            {
+                //for wildcard case, we need to add the closest encloser and add proof of cover since validator wont be able to match qname hashed owner name to the NO DATA NSEC3 record
+                string closestEncloser = AuthZoneManager.GetParentZone(zone.Name);
+                if (closestEncloser is null)
+                    closestEncloser = "";
+
+                string closestEncloserHashedOwnerName = nsec3Param.ComputeHashedOwnerNameBase32HexString(closestEncloser) + (apexZone.Name.Length > 0 ? "." + apexZone.Name : "");
+
+                AuthZone nsec3ZoneClosestEncloser = GetAuthZone(apexZone.Name, closestEncloserHashedOwnerName);
+                if (nsec3ZoneClosestEncloser is not null)
+                {
+                    nsec3Records = new List<DnsResourceRecord>(4);
+                    nsec3Records.AddRange(FindNSec3ProofOfNonExistenceNoData(nsec3ZoneClosestEncloser));
+
+                    string qnameHashedOwnerName = nsec3Param.ComputeHashedOwnerNameBase32HexString(domain) + (apexZone.Name.Length > 0 ? "." + apexZone.Name : "");
+                    NSec3AddProofOfCoverFor(qnameHashedOwnerName, apexZone.Name, nsec3Records);
+                }
+            }
+
             string hashedOwnerName = nsec3Param.ComputeHashedOwnerNameBase32HexString(zone.Name) + (apexZone.Name.Length > 0 ? "." + apexZone.Name : "");
 
             AuthZone nsec3Zone = GetAuthZone(apexZone.Name, hashedOwnerName);
@@ -985,16 +1035,89 @@ namespace DnsServerCore.Dns.Trees
                 return FindNSec3ProofOfNonExistenceNxDomain(zone.Name, false);
             }
 
-            return FindNSec3ProofOfNonExistenceNoData(nsec3Zone);
+            IReadOnlyList<DnsResourceRecord> nsec3RecordsNoData = FindNSec3ProofOfNonExistenceNoData(nsec3Zone);
+
+            if (nsec3Records is null)
+                return nsec3RecordsNoData;
+
+            foreach (DnsResourceRecord nsec3Record in nsec3RecordsNoData)
+            {
+                if (!nsec3Records.Contains(nsec3Record))
+                    nsec3Records.Add(nsec3Record);
+            }
+
+            return nsec3Records;
         }
 
-        public IReadOnlyList<DnsResourceRecord> FindNSec3ProofOfNonExistenceNoData(AuthZone nsec3Zone)
+        private static IReadOnlyList<DnsResourceRecord> FindNSec3ProofOfNonExistenceNoData(AuthZone nsec3Zone)
         {
             IReadOnlyList<DnsResourceRecord> nsec3Records = nsec3Zone.QueryRecords(DnsResourceRecordType.NSEC3, true);
             if (nsec3Records.Count > 0)
                 return nsec3Records;
 
             return Array.Empty<DnsResourceRecord>();
+        }
+
+        private void NSecAddProofOfCoverFor(string domain, List<DnsResourceRecord> nsecRecords)
+        {
+            byte[] key = ConvertToByteKey(domain);
+
+            AuthZoneNode authZoneNode = FindZoneNode(key, false, out Node currentNode, out _, out Node closestAuthorityNode, out _, out _, out ApexZone closestAuthority);
+            if (authZoneNode is not null)
+                throw new InvalidOperationException($"Cannot prove non-existence: The domain name '{domain}' exists and probably got added just now."); //domain exists! cannot prove non-existence
+
+            Node previousNode = GetPreviousSubDomainZoneNode(key, currentNode, closestAuthorityNode.Depth);
+            if (previousNode is not null)
+            {
+                AuthZone authZone = GetAuthZoneFromNode(previousNode, closestAuthority.Name);
+                if (authZone is not null)
+                {
+                    IReadOnlyList<DnsResourceRecord> proofOfCoverRecords = authZone.QueryRecords(DnsResourceRecordType.NSEC, true);
+
+                    foreach (DnsResourceRecord proofOfCoverRecord in proofOfCoverRecords)
+                    {
+                        if (!nsecRecords.Contains(proofOfCoverRecord))
+                            nsecRecords.Add(proofOfCoverRecord);
+                    }
+                }
+            }
+        }
+
+        private void NSec3AddProofOfCoverFor(string hashedOwnerName, string zoneName, List<DnsResourceRecord> nsec3Records)
+        {
+            IReadOnlyList<DnsResourceRecord> TryFindPreviousNSec3Records(string ownerName)
+            {
+                while (true)
+                {
+                    AuthZone zone = FindPreviousSubDomainZone(zoneName, ownerName);
+                    if (zone is null)
+                        return null; //no previous auth zone found
+
+                    IReadOnlyList<DnsResourceRecord> previousNSec3Records = zone.QueryRecords(DnsResourceRecordType.NSEC3, true);
+                    if (previousNSec3Records.Count > 0)
+                        return previousNSec3Records; //found proof of cover
+
+                    ownerName = zone.Name;
+                }
+            }
+
+            //find previous NSEC3 for the hashed owner name
+            IReadOnlyList<DnsResourceRecord> proofOfCoverRecords = TryFindPreviousNSec3Records(hashedOwnerName);
+
+            if (proofOfCoverRecords is null)
+            {
+                //didnt find previous NSEC3; find the last NSEC3 which will give the proof of cover
+                proofOfCoverRecords = TryFindPreviousNSec3Records("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz0" + (zoneName.Length > 0 ? "." + zoneName : ""));
+            }
+
+            if (proofOfCoverRecords is null)
+                throw new InvalidOperationException();
+
+            foreach (DnsResourceRecord proofOfCoverRecord in proofOfCoverRecords)
+            {
+                if (!nsec3Records.Contains(proofOfCoverRecord))
+                    nsec3Records.Add(proofOfCoverRecord);
+            }
         }
 
         #endregion
