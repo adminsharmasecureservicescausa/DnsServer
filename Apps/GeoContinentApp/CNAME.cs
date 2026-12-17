@@ -1,6 +1,6 @@
 ﻿/*
 Technitium DNS Server
-Copyright (C) 2021  Shreyas Zare (shreyas@technitium.com)
+Copyright (C) 2026  Shreyas Zare (shreyas@technitium.com)
 
 This program is free software: you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
@@ -19,12 +19,13 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 using DnsServerCore.ApplicationCommon;
 using MaxMind.GeoIP2.Responses;
-using Newtonsoft.Json;
 using System;
 using System.Collections.Generic;
 using System.Net;
+using System.Text.Json;
 using System.Threading.Tasks;
 using TechnitiumLibrary.Net.Dns;
+using TechnitiumLibrary.Net.Dns.EDnsOptions;
 using TechnitiumLibrary.Net.Dns.ResourceRecords;
 
 namespace GeoContinent
@@ -33,7 +34,8 @@ namespace GeoContinent
     {
         #region variables
 
-        MaxMind _maxMind;
+        IDnsServer? _dnsServer;
+        MaxMind? _maxMind;
 
         #endregion
 
@@ -47,10 +49,7 @@ namespace GeoContinent
                 return;
 
             if (disposing)
-            {
-                if (_maxMind is not null)
-                    _maxMind.Dispose();
-            }
+                _maxMind?.Dispose();
 
             _disposed = true;
         }
@@ -64,44 +63,130 @@ namespace GeoContinent
 
         #region public
 
-        public Task InitializeAsync(IDnsServer dnsServer, string config)
+        public Task InitializeAsync(IDnsServer dnsServer, string? config)
         {
+            _dnsServer = dnsServer;
             _maxMind = MaxMind.Create(dnsServer);
 
             return Task.CompletedTask;
         }
 
-        public Task<DnsDatagram> ProcessRequestAsync(DnsDatagram request, IPEndPoint remoteEP, DnsTransportProtocol protocol, bool isRecursionAllowed, string zoneName, uint appRecordTtl, string appRecordData)
+        public Task<DnsDatagram?> ProcessRequestAsync(DnsDatagram request, IPEndPoint remoteEP, DnsTransportProtocol protocol, bool isRecursionAllowed, string zoneName, string appRecordName, uint appRecordTtl, string appRecordData)
         {
-            dynamic jsonAppRecordData = JsonConvert.DeserializeObject(appRecordData);
-            dynamic jsonContinent;
+            DnsQuestionRecord question = request.Question[0];
 
-            if (_maxMind.DatabaseReader.TryCountry(remoteEP.Address, out CountryResponse response))
+            if (!question.Name.Equals(appRecordName, StringComparison.OrdinalIgnoreCase) && !appRecordName.StartsWith('*'))
+                return Task.FromResult<DnsDatagram?>(null);
+
+            if (_maxMind is null)
+                throw new InvalidOperationException("MaxMind database not initialized.");
+
+            using JsonDocument jsonDocument = JsonDocument.Parse(appRecordData, Address._jsonParseOptions);
+            JsonElement jsonAppRecordData = jsonDocument.RootElement;
+            JsonElement jsonContinent = default;
+            string? continentCode = null;
+
+            byte scopePrefixLength = 0;
+            EDnsClientSubnetOptionData requestECS = request.GetEDnsClientSubnetOption();
+            if (requestECS is not null)
             {
-                jsonContinent = jsonAppRecordData[response.Continent.Code];
-                if (jsonContinent == null)
-                    jsonContinent = jsonAppRecordData["default"];
+                long? asn = null;
+
+                if ((_maxMind.IspReader is not null) && _maxMind.IspReader.TryIsp(requestECS.Address, out IspResponse? csIsp) && (csIsp.Network is not null))
+                {
+                    scopePrefixLength = (byte)csIsp.Network.PrefixLength;
+                    asn = csIsp.AutonomousSystemNumber;
+                }
+                else if ((_maxMind.AsnReader is not null) && _maxMind.AsnReader.TryAsn(requestECS.Address, out AsnResponse? csAsn) && (csAsn.Network is not null))
+                {
+                    scopePrefixLength = (byte)csAsn.Network.PrefixLength;
+                    asn = csAsn.AutonomousSystemNumber;
+                }
+                else
+                {
+                    scopePrefixLength = requestECS.SourcePrefixLength;
+                }
+
+                if ((asn is null) || !jsonAppRecordData.TryGetProperty("AS" + asn, out jsonContinent))
+                {
+                    if (_maxMind.CountryReader.TryCountry(requestECS.Address, out CountryResponse? csResponse) && (csResponse.Continent.Code is not null))
+                    {
+                        if (!jsonAppRecordData.TryGetProperty(csResponse.Continent.Code, out jsonContinent))
+                            if (!Address.TryMatchGroup(jsonAppRecordData, asn, csResponse.Continent.Code, out jsonContinent))
+                                if (jsonAppRecordData.TryGetProperty("default", out jsonContinent))
+                                    continentCode = csResponse.Continent.Code.ToLowerInvariant();
+                    }
+                    else if (asn is not null)
+                    {
+                        if (!Address.TryMatchGroup(jsonAppRecordData, asn, null, out jsonContinent))
+                            if (jsonAppRecordData.TryGetProperty("default", out jsonContinent))
+                                continentCode = "default";
+                    }
+                }
             }
-            else
+
+            if (jsonContinent.ValueKind == JsonValueKind.Undefined)
             {
-                jsonContinent = jsonAppRecordData["default"];
+                long? asn = null;
+
+                if ((_maxMind.IspReader is not null) && _maxMind.IspReader.TryIsp(remoteEP.Address, out IspResponse? csIsp) && (csIsp.Network is not null))
+                    asn = csIsp.AutonomousSystemNumber;
+                else if ((_maxMind.AsnReader is not null) && _maxMind.AsnReader.TryAsn(remoteEP.Address, out AsnResponse? csAsn) && (csAsn.Network is not null))
+                    asn = csAsn.AutonomousSystemNumber;
+
+                if ((asn is null) || !jsonAppRecordData.TryGetProperty("AS" + asn, out jsonContinent))
+                {
+                    if (_maxMind.CountryReader.TryCountry(remoteEP.Address, out CountryResponse? response) && (response.Continent.Code is not null))
+                    {
+                        if (!jsonAppRecordData.TryGetProperty(response.Continent.Code, out jsonContinent))
+                            if (!Address.TryMatchGroup(jsonAppRecordData, asn, response.Continent.Code, out jsonContinent))
+                            {
+                                if (!jsonAppRecordData.TryGetProperty("default", out jsonContinent))
+                                    return Task.FromResult<DnsDatagram?>(null);
+
+                                continentCode = response.Continent.Code.ToLowerInvariant();
+                            }
+                    }
+                    else if (asn is not null)
+                    {
+                        if (!Address.TryMatchGroup(jsonAppRecordData, asn, null, out jsonContinent))
+                        {
+                            if (!jsonAppRecordData.TryGetProperty("default", out jsonContinent))
+                                return Task.FromResult<DnsDatagram?>(null);
+
+                            continentCode = "default";
+                        }
+                    }
+                    else
+                    {
+                        if (!jsonAppRecordData.TryGetProperty("default", out jsonContinent))
+                            return Task.FromResult<DnsDatagram?>(null);
+
+                        continentCode = "default";
+                    }
+                }
             }
 
-            if (jsonContinent == null)
-                return Task.FromResult<DnsDatagram>(null);
-
-            string cname = jsonContinent.Value;
+            string? cname = jsonContinent.GetString();
             if (string.IsNullOrEmpty(cname))
-                return Task.FromResult<DnsDatagram>(null);
+                return Task.FromResult<DnsDatagram?>(null);
+
+            if (continentCode is not null)
+                cname = cname.Replace("{ContinentCode}", continentCode, StringComparison.OrdinalIgnoreCase);
 
             IReadOnlyList<DnsResourceRecord> answers;
 
-            if (request.Question[0].Name.Equals(zoneName, StringComparison.OrdinalIgnoreCase)) //check for zone apex
-                answers = new DnsResourceRecord[] { new DnsResourceRecord(request.Question[0].Name, DnsResourceRecordType.ANAME, DnsClass.IN, appRecordTtl, new DnsANAMERecordData(cname)) }; //use ANAME
+            if (question.Name.Equals(zoneName, StringComparison.OrdinalIgnoreCase)) //check for zone apex
+                answers = [new DnsResourceRecord(question.Name, DnsResourceRecordType.ANAME, DnsClass.IN, appRecordTtl, new DnsANAMERecordData(cname))]; //use ANAME
             else
-                answers = new DnsResourceRecord[] { new DnsResourceRecord(request.Question[0].Name, DnsResourceRecordType.CNAME, DnsClass.IN, appRecordTtl, new DnsCNAMERecordData(cname)) };
+                answers = [new DnsResourceRecord(question.Name, DnsResourceRecordType.CNAME, DnsClass.IN, appRecordTtl, new DnsCNAMERecordData(cname))];
 
-            return Task.FromResult(new DnsDatagram(request.Identifier, true, request.OPCODE, true, false, request.RecursionDesired, isRecursionAllowed, false, false, DnsResponseCode.NoError, request.Question, answers));
+            EDnsOption[]? options = null;
+
+            if (requestECS is not null)
+                options = EDnsClientSubnetOptionData.GetEDnsClientSubnetOption(requestECS.SourcePrefixLength, scopePrefixLength, requestECS.Address);
+
+            return Task.FromResult<DnsDatagram?>(new DnsDatagram(request.Identifier, true, request.OPCODE, true, false, request.RecursionDesired, isRecursionAllowed, false, false, DnsResponseCode.NoError, request.Question, answers, null, null, _dnsServer!.UdpPayloadSize, EDnsHeaderFlags.None, options));
         }
 
         #endregion
@@ -109,7 +194,7 @@ namespace GeoContinent
         #region properties
 
         public string Description
-        { get { return "Returns CNAME record based on the continent the client queries from using MaxMind GeoIP2 Country database. Note that the app will return ANAME record for an APP record at zone apex. Use the two character continent code like \"NA\" (North America) or \"OC\" (Oceania)."; } }
+        { get { return "Returns CNAME record based on the continent or Autonomous System Number (ASN) the client queries from using MaxMind GeoIP2 Country database. Note that the app will return ANAME record for an APP record at zone apex. Use the two character continent code like \"NA\" (North America) or \"OC\" (Oceania) or ASN like 'AS1234'. Note that ASN will be matched before the continent code. You can also use '{ContinentCode}' variable in the default case domain name which will get replaced by the app using the client's actual continent code or 'default' if not found."; } }
 
         public string ApplicationRecordDataTemplate
         {
@@ -117,7 +202,9 @@ namespace GeoContinent
             {
                 return @"{
   ""EU"": ""eu.example.com"",
-  ""default"": ""example.com""
+  ""AS1234"": ""xyz.example.com"",
+  ""custom-group"": ""abc.example.com"",
+  ""default"": ""{ContinentCode}.example.com""
 }";
             }
         }

@@ -1,6 +1,6 @@
 ﻿/*
 Technitium DNS Server
-Copyright (C) 2021  Shreyas Zare (shreyas@technitium.com)
+Copyright (C) 2026  Shreyas Zare (shreyas@technitium.com)
 
 This program is free software: you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
@@ -18,21 +18,22 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 */
 
 using DnsServerCore.ApplicationCommon;
-using Newtonsoft.Json;
 using System;
 using System.Collections.Generic;
 using System.Net;
+using System.Text.Json;
 using System.Threading.Tasks;
+using TechnitiumLibrary;
 using TechnitiumLibrary.Net.Dns;
 using TechnitiumLibrary.Net.Dns.ResourceRecords;
 
 namespace Failover
 {
-    public class CNAME : IDnsApplication, IDnsAppRecordRequestHandler
+    public sealed class CNAME : IDnsApplication, IDnsAppRecordRequestHandler
     {
         #region variables
 
-        HealthService _healthService;
+        HealthService? _healthService;
 
         #endregion
 
@@ -45,8 +46,7 @@ namespace Failover
             if (_disposed)
                 return;
 
-            if (_healthService is not null)
-                _healthService.Dispose();
+            _healthService?.Dispose();
 
             _disposed = true;
         }
@@ -55,31 +55,38 @@ namespace Failover
 
         #region private
 
-        private IReadOnlyList<DnsResourceRecord> GetAnswers(string domain, DnsQuestionRecord question, string zoneName, uint appRecordTtl, string healthCheck, Uri healthCheckUrl)
+        private DnsResourceRecord[]? GetAnswers(string domain, DnsQuestionRecord question, string zoneName, uint appRecordTtl, string healthCheck, Uri? healthCheckUrl)
         {
-            HealthCheckResponse response = _healthService.QueryStatus(domain, question.Type, healthCheck, healthCheckUrl, true);
+            DnsResourceRecordType healthCheckRecordType;
+
+            if (question.Type == DnsResourceRecordType.AAAA)
+                healthCheckRecordType = DnsResourceRecordType.AAAA;
+            else
+                healthCheckRecordType = DnsResourceRecordType.A;
+
+            HealthCheckResponse response = _healthService!.QueryStatus(domain, healthCheckRecordType, healthCheck, healthCheckUrl, true);
             switch (response.Status)
             {
                 case HealthStatus.Unknown:
                     if (question.Name.Equals(zoneName, StringComparison.OrdinalIgnoreCase)) //check for zone apex
-                        return new DnsResourceRecord[] { new DnsResourceRecord(question.Name, DnsResourceRecordType.ANAME, DnsClass.IN, 30, new DnsANAMERecordData(domain)) }; //use ANAME
+                        return [new DnsResourceRecord(question.Name, DnsResourceRecordType.ANAME, DnsClass.IN, 10, new DnsANAMERecordData(domain))]; //use ANAME
                     else
-                        return new DnsResourceRecord[] { new DnsResourceRecord(question.Name, DnsResourceRecordType.CNAME, DnsClass.IN, 30, new DnsCNAMERecordData(domain)) };
+                        return [new DnsResourceRecord(question.Name, DnsResourceRecordType.CNAME, DnsClass.IN, 10, new DnsCNAMERecordData(domain))];
 
                 case HealthStatus.Healthy:
                     if (question.Name.Equals(zoneName, StringComparison.OrdinalIgnoreCase)) //check for zone apex
-                        return new DnsResourceRecord[] { new DnsResourceRecord(question.Name, DnsResourceRecordType.ANAME, DnsClass.IN, appRecordTtl, new DnsANAMERecordData(domain)) }; //use ANAME
+                        return [new DnsResourceRecord(question.Name, DnsResourceRecordType.ANAME, DnsClass.IN, appRecordTtl, new DnsANAMERecordData(domain))]; //use ANAME
                     else
-                        return new DnsResourceRecord[] { new DnsResourceRecord(question.Name, DnsResourceRecordType.CNAME, DnsClass.IN, appRecordTtl, new DnsCNAMERecordData(domain)) };
+                        return [new DnsResourceRecord(question.Name, DnsResourceRecordType.CNAME, DnsClass.IN, appRecordTtl, new DnsCNAMERecordData(domain))];
             }
 
             return null;
         }
 
-        private void GetStatusAnswers(string domain, FailoverType type, DnsQuestionRecord question, uint appRecordTtl, string healthCheck, Uri healthCheckUrl, List<DnsResourceRecord> answers)
+        private void GetStatusAnswers(string domain, FailoverType type, DnsQuestionRecord question, uint appRecordTtl, string healthCheck, Uri? healthCheckUrl, List<DnsResourceRecord> answers)
         {
             {
-                HealthCheckResponse response = _healthService.QueryStatus(domain, DnsResourceRecordType.A, healthCheck, healthCheckUrl, false);
+                HealthCheckResponse response = _healthService!.QueryStatus(domain, DnsResourceRecordType.A, healthCheck, healthCheckUrl, false);
 
                 string text = "app=failover; cnameType=" + type.ToString() + "; domain=" + domain + "; qType: A; healthCheck=" + healthCheck + (healthCheckUrl is null ? "" : "; healthCheckUrl=" + healthCheckUrl.AbsoluteUri) + "; healthStatus=" + response.Status.ToString() + ";";
 
@@ -90,7 +97,7 @@ namespace Failover
             }
 
             {
-                HealthCheckResponse response = _healthService.QueryStatus(domain, DnsResourceRecordType.AAAA, healthCheck, healthCheckUrl, false);
+                HealthCheckResponse response = _healthService!.QueryStatus(domain, DnsResourceRecordType.AAAA, healthCheck, healthCheckUrl, false);
 
                 string text = "app=failover; cnameType=" + type.ToString() + "; domain=" + domain + "; qType: AAAA; healthCheck=" + healthCheck + (healthCheckUrl is null ? "" : "; healthCheckUrl=" + healthCheckUrl.AbsoluteUri) + "; healthStatus=" + response.Status.ToString() + ";";
 
@@ -105,7 +112,7 @@ namespace Failover
 
         #region public
 
-        public Task InitializeAsync(IDnsServer dnsServer, string config)
+        public Task InitializeAsync(IDnsServer dnsServer, string? config)
         {
             if (_healthService is null)
                 _healthService = HealthService.Create(dnsServer);
@@ -115,21 +122,28 @@ namespace Failover
             return Task.CompletedTask;
         }
 
-        public Task<DnsDatagram> ProcessRequestAsync(DnsDatagram request, IPEndPoint remoteEP, DnsTransportProtocol protocol, bool isRecursionAllowed, string zoneName, uint appRecordTtl, string appRecordData)
+        public Task<DnsDatagram?> ProcessRequestAsync(DnsDatagram request, IPEndPoint remoteEP, DnsTransportProtocol protocol, bool isRecursionAllowed, string zoneName, string appRecordName, uint appRecordTtl, string appRecordData)
         {
             DnsQuestionRecord question = request.Question[0];
 
-            dynamic jsonAppRecordData = JsonConvert.DeserializeObject(appRecordData);
+            if (!question.Name.Equals(appRecordName, StringComparison.OrdinalIgnoreCase) && !appRecordName.StartsWith('*'))
+                return Task.FromResult<DnsDatagram?>(null);
 
-            string healthCheck = jsonAppRecordData.healthCheck?.Value;
-            Uri healthCheckUrl = null;
+            using JsonDocument jsonDocument = JsonDocument.Parse(appRecordData, Address._jsonParseOptions);
+            JsonElement jsonAppRecordData = jsonDocument.RootElement;
 
-            if (_healthService.HealthChecks.TryGetValue(healthCheck, out HealthCheck hc) && ((hc.Type == HealthCheckType.Https) || (hc.Type == HealthCheckType.Http)) && (hc.Url is null))
+            string? healthCheck = jsonAppRecordData.GetPropertyValue("healthCheck", null);
+            if (string.IsNullOrEmpty(healthCheck))
+                throw new FormatException("No 'healthCheck' was configured for: " + appRecordName);
+
+            Uri? healthCheckUrl = null;
+
+            if (_healthService!.HealthChecks.TryGetValue(healthCheck, out HealthCheck? hc) && ((hc.Type == HealthCheckType.Https) || (hc.Type == HealthCheckType.Http)) && (hc.Url is null))
             {
                 //read health check url only for http/https type checks and only when app config does not have an url configured
-                if ((jsonAppRecordData.healthCheckUrl is not null) && (jsonAppRecordData.healthCheckUrl.Value is not null))
+                if (jsonAppRecordData.TryGetProperty("healthCheckUrl", out JsonElement jsonHealthCheckUrl) && (jsonHealthCheckUrl.ValueKind == JsonValueKind.String))
                 {
-                    healthCheckUrl = new Uri(jsonAppRecordData.healthCheckUrl.Value);
+                    healthCheckUrl = new Uri(jsonHealthCheckUrl.GetString()!);
                 }
                 else
                 {
@@ -140,57 +154,60 @@ namespace Failover
                 }
             }
 
-            IReadOnlyList<DnsResourceRecord> answers;
+            IReadOnlyList<DnsResourceRecord>? answers = null;
 
             if (question.Type == DnsResourceRecordType.TXT)
             {
-                bool allowTxtStatus;
-
-                if (jsonAppRecordData.allowTxtStatus == null)
-                    allowTxtStatus = false;
-                else
-                    allowTxtStatus = jsonAppRecordData.allowTxtStatus.Value;
-
+                bool allowTxtStatus = jsonAppRecordData.GetPropertyValue("allowTxtStatus", false);
                 if (!allowTxtStatus)
-                    return Task.FromResult<DnsDatagram>(null);
+                    return Task.FromResult<DnsDatagram?>(null);
 
                 List<DnsResourceRecord> txtAnswers = new List<DnsResourceRecord>();
 
-                GetStatusAnswers(jsonAppRecordData.primary.Value, FailoverType.Primary, question, 30, healthCheck, healthCheckUrl, txtAnswers);
+                if (jsonAppRecordData.TryGetProperty("primary", out JsonElement jsonPrimary) && (jsonPrimary.ValueKind == JsonValueKind.String))
+                    GetStatusAnswers(jsonPrimary.GetString()!, FailoverType.Primary, question, 30, healthCheck, healthCheckUrl, txtAnswers);
 
-                foreach (dynamic jsonDomain in jsonAppRecordData.secondary)
-                    GetStatusAnswers(jsonDomain.Value, FailoverType.Secondary, question, 30, healthCheck, healthCheckUrl, txtAnswers);
+                if (jsonAppRecordData.TryGetProperty("secondary", out JsonElement jsonSecondary) && (jsonSecondary.ValueKind == JsonValueKind.Array))
+                {
+                    foreach (JsonElement jsonDomain in jsonSecondary.EnumerateArray())
+                        GetStatusAnswers(jsonDomain.ToString(), FailoverType.Secondary, question, 30, healthCheck, healthCheckUrl, txtAnswers);
+                }
 
                 answers = txtAnswers;
             }
             else
             {
-                answers = GetAnswers(jsonAppRecordData.primary.Value, question, zoneName, appRecordTtl, healthCheck, healthCheckUrl);
+                if (jsonAppRecordData.TryGetProperty("primary", out JsonElement jsonPrimary) && (jsonPrimary.ValueKind == JsonValueKind.String))
+                    answers = GetAnswers(jsonPrimary.GetString()!, question, zoneName, appRecordTtl, healthCheck, healthCheckUrl);
+
                 if (answers is null)
                 {
-                    foreach (dynamic jsonDomain in jsonAppRecordData.secondary)
+                    if (jsonAppRecordData.TryGetProperty("secondary", out JsonElement jsonSecondary) && (jsonSecondary.ValueKind == JsonValueKind.Array))
                     {
-                        answers = GetAnswers(jsonDomain.Value, question, zoneName, appRecordTtl, healthCheck, healthCheckUrl);
-                        if (answers is not null)
-                            break;
+                        foreach (JsonElement jsonDomain in jsonSecondary.EnumerateArray())
+                        {
+                            answers = GetAnswers(jsonDomain.ToString(), question, zoneName, appRecordTtl, healthCheck, healthCheckUrl);
+                            if (answers is not null)
+                                break;
+                        }
                     }
 
                     if (answers is null)
                     {
-                        if ((jsonAppRecordData.serverDown is null) || (jsonAppRecordData.serverDown.Value is null))
-                            return Task.FromResult<DnsDatagram>(null);
+                        if (!jsonAppRecordData.TryGetProperty("serverDown", out JsonElement jsonServerDown) || (jsonServerDown.ValueKind != JsonValueKind.String))
+                            return Task.FromResult<DnsDatagram?>(null);
 
-                        string serverDown = jsonAppRecordData.serverDown.Value;
+                        string serverDown = jsonServerDown.GetString()!;
 
                         if (question.Name.Equals(zoneName, StringComparison.OrdinalIgnoreCase)) //check for zone apex
-                            answers = new DnsResourceRecord[] { new DnsResourceRecord(question.Name, DnsResourceRecordType.ANAME, DnsClass.IN, 30, new DnsANAMERecordData(serverDown)) }; //use ANAME
+                            answers = [new DnsResourceRecord(question.Name, DnsResourceRecordType.ANAME, DnsClass.IN, 30, new DnsANAMERecordData(serverDown))]; //use ANAME
                         else
-                            answers = new DnsResourceRecord[] { new DnsResourceRecord(question.Name, DnsResourceRecordType.CNAME, DnsClass.IN, 30, new DnsCNAMERecordData(serverDown)) };
+                            answers = [new DnsResourceRecord(question.Name, DnsResourceRecordType.CNAME, DnsClass.IN, 30, new DnsCNAMERecordData(serverDown))];
                     }
                 }
             }
 
-            return Task.FromResult(new DnsDatagram(request.Identifier, true, request.OPCODE, true, false, request.RecursionDesired, isRecursionAllowed, false, false, DnsResponseCode.NoError, request.Question, answers));
+            return Task.FromResult<DnsDatagram?>(new DnsDatagram(request.Identifier, true, request.OPCODE, true, false, request.RecursionDesired, isRecursionAllowed, false, false, DnsResponseCode.NoError, request.Question, answers));
         }
 
         #endregion

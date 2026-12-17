@@ -1,6 +1,6 @@
 ﻿/*
 Technitium DNS Server
-Copyright (C) 2022  Shreyas Zare (shreyas@technitium.com)
+Copyright (C) 2026  Shreyas Zare (shreyas@technitium.com)
 
 This program is free software: you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
@@ -17,15 +17,32 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 */
 
+using DnsServerCore.Auth;
+using DnsServerCore.Cluster;
 using DnsServerCore.Dhcp;
 using DnsServerCore.Dns;
-using DnsServerCore.Dns.ResourceRecords;
-using DnsServerCore.Dns.ZoneManagers;
+using DnsServerCore.Dns.Applications;
+using DnsServerCore.Dns.Dnssec;
 using DnsServerCore.Dns.Zones;
-using Newtonsoft.Json;
-using Newtonsoft.Json.Converters;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authentication.BearerToken;
+using Microsoft.AspNetCore.Authentication.OpenIdConnect;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Connections;
+using Microsoft.AspNetCore.Diagnostics;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.ResponseCompression;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.AspNetCore.StaticFiles;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.FileProviders;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Primitives;
+using Microsoft.IdentityModel.Protocols;
+using Microsoft.IdentityModel.Protocols.OpenIdConnect;
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
@@ -37,133 +54,157 @@ using System.Reflection;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using TechnitiumLibrary;
 using TechnitiumLibrary.IO;
 using TechnitiumLibrary.Net;
 using TechnitiumLibrary.Net.Dns;
+using TechnitiumLibrary.Net.Dns.ClientConnection;
 using TechnitiumLibrary.Net.Dns.ResourceRecords;
-using TechnitiumLibrary.Net.Http;
-using TechnitiumLibrary.Net.Proxy;
+using TechnitiumLibrary.Net.Http.Client;
 
 namespace DnsServerCore
 {
-    public sealed class DnsWebService : IDisposable
+    public sealed partial class DnsWebService : IAsyncDisposable, IDisposable
     {
-        #region enum
-
-        enum ServiceState
-        {
-            Stopped = 0,
-            Starting = 1,
-            Running = 2,
-            Stopping = 3
-        }
-
-        #endregion
-
         #region variables
 
-        readonly static RandomNumberGenerator _rng = RandomNumberGenerator.Create();
+        readonly static char[] commaSeparator = new char[] { ',' };
+        static readonly IPEndPoint IPENDPOINT_ANY_0 = new IPEndPoint(IPAddress.Any, 0);
 
+        readonly Version _currentVersion;
+        readonly DateTime _uptimestamp = DateTime.UtcNow;
+        readonly string _appFolder;
+        readonly string _configFolder;
+
+        readonly LogManager _log;
+        readonly AuthManager _authManager;
+
+        readonly WebServiceApi _api;
         readonly WebServiceDashboardApi _dashboardApi;
         readonly WebServiceZonesApi _zonesApi;
         readonly WebServiceOtherZonesApi _otherZonesApi;
         readonly WebServiceAppsApi _appsApi;
+        readonly WebServiceSettingsApi _settingsApi;
         readonly WebServiceDhcpApi _dhcpApi;
+        readonly WebServiceAuthApi _authApi;
+        readonly WebServiceClusterApi _clusterApi;
         readonly WebServiceLogsApi _logsApi;
 
-        readonly Version _currentVersion;
-        readonly string _appFolder;
-        readonly string _configFolder;
-        readonly Uri _updateCheckUri;
+        WebApplication _webService;
+        HttpClientNetworkHandler _ssoHttpHandler;
+        HttpClient _ssoHttpClient;
 
-        readonly LogManager _log;
-
+        ClusterManager _clusterManager;
         DnsServer _dnsServer;
         DhcpServer _dhcpServer;
 
-        IReadOnlyList<IPAddress> _webServiceLocalAddresses = new IPAddress[] { IPAddress.Any, IPAddress.IPv6Any };
+        //web service
         int _webServiceHttpPort = 5380;
         int _webServiceTlsPort = 53443;
+
+        IReadOnlyList<IPAddress> _webServiceLocalAddresses = [IPAddress.Any, IPAddress.IPv6Any];
+
+        bool _webServiceEnableHttpUnixSocket;
+        string _webServiceHttpUnixSocket;
+
+        bool _webServiceEnableTlsUnixSocket;
+        string _webServiceTlsUnixSocket;
+
         bool _webServiceEnableTls;
+        bool _webServiceEnableHttp3;
         bool _webServiceHttpToTlsRedirect;
         bool _webServiceUseSelfSignedTlsCertificate;
+
+        IReadOnlyCollection<NetworkAccessControl> _webServiceReverseProxyAddresses =
+            [
+                new NetworkAccessControl(IPAddress.Parse("127.0.0.0"), 8),
+                new NetworkAccessControl(IPAddress.Parse("10.0.0.0"), 8),
+                new NetworkAccessControl(IPAddress.Parse("100.64.0.0"), 10),
+                new NetworkAccessControl(IPAddress.Parse("169.254.0.0"), 16),
+                new NetworkAccessControl(IPAddress.Parse("172.16.0.0"), 12),
+                new NetworkAccessControl(IPAddress.Parse("192.168.0.0"), 16),
+                new NetworkAccessControl(IPAddress.Parse("2000::"), 3, true),
+                new NetworkAccessControl(IPAddress.IPv6Any, 0)
+            ];
+
         string _webServiceTlsCertificatePath;
         string _webServiceTlsCertificatePassword;
-        DateTime _webServiceTlsCertificateLastModifiedOn;
-
-        HttpListener _webService;
-        IReadOnlyList<Socket> _webServiceTlsListeners;
-        X509Certificate2 _webServiceTlsCertificate;
-        readonly IndependentTaskScheduler _webServiceTaskScheduler = new IndependentTaskScheduler(ThreadPriority.AboveNormal);
-        string _webServiceHostname;
-        IPEndPoint _webServiceHttpEP;
-
-        string _dnsTlsCertificatePath;
-        string _dnsTlsCertificatePassword;
-        DateTime _dnsTlsCertificateLastModifiedOn;
+        string _webServiceRealIpHeader = "X-Real-IP";
+        string _webServiceCspFrameAncestorsHeader = "'none'";
 
         Timer _tlsCertificateUpdateTimer;
         const int TLS_CERTIFICATE_UPDATE_TIMER_INITIAL_INTERVAL = 60000;
         const int TLS_CERTIFICATE_UPDATE_TIMER_INTERVAL = 60000;
 
-        const int MAX_LOGIN_ATTEMPTS = 5;
-        const int BLOCK_ADDRESS_INTERVAL = 5 * 60 * 1000;
-        readonly ConcurrentDictionary<IPAddress, int> _failedLoginAttempts = new ConcurrentDictionary<IPAddress, int>();
-        readonly ConcurrentDictionary<IPAddress, DateTime> _blockedAddresses = new ConcurrentDictionary<IPAddress, DateTime>();
-        readonly ConcurrentDictionary<string, string> _credentials = new ConcurrentDictionary<string, string>();
-        readonly ConcurrentDictionary<string, UserSession> _sessions = new ConcurrentDictionary<string, UserSession>();
+        DateTime _webServiceCertificateLastModifiedOn;
+        SslServerAuthenticationOptions _webServiceSslServerAuthenticationOptions;
 
-        volatile ServiceState _state = ServiceState.Stopped;
-
-        Timer _blockListUpdateTimer;
-        DateTime _blockListLastUpdatedOn;
-        int _blockListUpdateIntervalHours = 24;
-        const int BLOCK_LIST_UPDATE_TIMER_INITIAL_INTERVAL = 5000;
-        const int BLOCK_LIST_UPDATE_TIMER_PERIODIC_INTERVAL = 900000;
-
-        Timer _temporaryDisableBlockingTimer;
-        DateTime _temporaryDisableBlockingTill;
+        bool _ssoEnabled;
 
         List<string> _configDisabledZones;
+
+        readonly Lock _saveLock = new Lock();
+        bool _pendingSave;
+        readonly Timer _saveTimer;
+        const int SAVE_TIMER_INITIAL_INTERVAL = 5000;
+
+        bool _isRunning;
 
         #endregion
 
         #region constructor
 
-        public DnsWebService(string configFolder = null, Uri updateCheckUri = null, Uri appStoreUri = null)
+        public DnsWebService(bool isPortableApp, string configFolder = null, Uri updateCheckUri = null)
         {
+            Assembly assembly = Assembly.GetExecutingAssembly();
+
+            _currentVersion = assembly.GetName().Version;
+            _appFolder = Path.GetDirectoryName(assembly.Location);
+
+            if (configFolder is null)
+                _configFolder = Path.Combine(_appFolder, "config");
+            else
+                _configFolder = Path.GetFullPath(configFolder);
+
+            Directory.CreateDirectory(_configFolder);
+            Directory.CreateDirectory(Path.Combine(_configFolder, "blocklists"));
+            Directory.CreateDirectory(Path.Combine(_configFolder, "zones"));
+
+            _log = new LogManager(isPortableApp, _configFolder);
+            _authManager = new AuthManager(this, _configFolder, _log);
+
+            _api = new WebServiceApi(this, updateCheckUri);
             _dashboardApi = new WebServiceDashboardApi(this);
             _zonesApi = new WebServiceZonesApi(this);
             _otherZonesApi = new WebServiceOtherZonesApi(this);
-            _appsApi = new WebServiceAppsApi(this, appStoreUri);
+            _appsApi = new WebServiceAppsApi(this);
+            _settingsApi = new WebServiceSettingsApi(this);
             _dhcpApi = new WebServiceDhcpApi(this);
+            _authApi = new WebServiceAuthApi(this);
+            _clusterApi = new WebServiceClusterApi(this);
             _logsApi = new WebServiceLogsApi(this);
 
-            Assembly assembly = Assembly.GetExecutingAssembly();
-            AssemblyName assemblyName = assembly.GetName();
-
-            _currentVersion = assemblyName.Version;
-            _appFolder = Path.GetDirectoryName(assembly.Location);
-
-            if (configFolder == null)
-                _configFolder = Path.Combine(_appFolder, "config");
-            else
-                _configFolder = configFolder;
-
-            if (!Directory.Exists(_configFolder))
-                Directory.CreateDirectory(_configFolder);
-
-            _updateCheckUri = updateCheckUri;
-
-            _log = new LogManager(_configFolder);
-
-            string blockListsFolder = Path.Combine(_configFolder, "blocklists");
-
-            if (!Directory.Exists(blockListsFolder))
-                Directory.CreateDirectory(blockListsFolder);
+            _saveTimer = new Timer(delegate (object state)
+            {
+                lock (_saveLock)
+                {
+                    if (_pendingSave)
+                    {
+                        try
+                        {
+                            SaveConfigFileInternal();
+                            _pendingSave = false;
+                        }
+                        catch (Exception ex)
+                        {
+                            _log.Write(ex);
+                        }
+                    }
+                }
+            });
         }
 
         #endregion
@@ -172,1040 +213,1428 @@ namespace DnsServerCore
 
         bool _disposed;
 
-        public void Dispose()
+        public async ValueTask DisposeAsync()
         {
             if (_disposed)
                 return;
 
-            Stop();
+            StopTlsCertificateUpdateTimer();
 
-            if (_webService != null)
-                _webService.Close();
+            lock (_saveLock)
+            {
+                _saveTimer?.Dispose();
 
-            if (_dnsServer != null)
-                _dnsServer.Dispose();
+                if (_pendingSave)
+                {
+                    try
+                    {
+                        SaveConfigFileInternal();
+                    }
+                    catch (Exception ex)
+                    {
+                        _log.Write(ex);
+                    }
+                    finally
+                    {
+                        _pendingSave = false;
+                    }
+                }
+            }
 
-            if (_dhcpServer != null)
-                _dhcpServer.Dispose();
+            await StopAsync();
 
-            if (_log != null)
-                _log.Dispose();
+            _authManager?.Dispose();
+
+            if (_log is not null)
+                await _log.DisposeAsync();
 
             _disposed = true;
+        }
+
+        public void Dispose()
+        {
+            DisposeAsync().Sync();
+        }
+
+        #endregion
+
+        #region config
+
+        private void LoadConfigFile()
+        {
+            string webServiceConfigFile = Path.Combine(_configFolder, "webservice.config");
+
+            try
+            {
+                using (FileStream fS = new FileStream(webServiceConfigFile, FileMode.Open, FileAccess.Read))
+                {
+                    ReadConfigFrom(fS);
+                }
+
+                _log.Write("Web Service config file was loaded: " + webServiceConfigFile);
+            }
+            catch (FileNotFoundException)
+            {
+                if (!TryLoadOldConfigFile())
+                {
+                    //old config file did not exist; read environment variables and generate new config
+                    CreateForwarderZoneToDisableDnssecForNTP();
+
+                    //web service
+                    string strWebServiceLocalAddresses = Environment.GetEnvironmentVariable("DNS_SERVER_WEB_SERVICE_LOCAL_ADDRESSES");
+                    if (!string.IsNullOrEmpty(strWebServiceLocalAddresses))
+                        _webServiceLocalAddresses = strWebServiceLocalAddresses.Split(IPAddress.Parse, commaSeparator);
+
+                    string strWebServiceHttpPort = Environment.GetEnvironmentVariable("DNS_SERVER_WEB_SERVICE_HTTP_PORT");
+                    if (!string.IsNullOrEmpty(strWebServiceHttpPort))
+                        _webServiceHttpPort = int.Parse(strWebServiceHttpPort);
+
+                    string webServiceTlsPort = Environment.GetEnvironmentVariable("DNS_SERVER_WEB_SERVICE_HTTPS_PORT");
+                    if (!string.IsNullOrEmpty(webServiceTlsPort))
+                        _webServiceTlsPort = int.Parse(webServiceTlsPort);
+
+                    UdpClientConnection.SocketPoolExcludedPorts = [(ushort)_webServiceTlsPort];
+
+                    string webServiceEnableTls = Environment.GetEnvironmentVariable("DNS_SERVER_WEB_SERVICE_ENABLE_HTTPS");
+                    if (!string.IsNullOrEmpty(webServiceEnableTls))
+                        _webServiceEnableTls = bool.Parse(webServiceEnableTls);
+
+                    string webServiceTlsCertificatePassword = Environment.GetEnvironmentVariable("DNS_SERVER_WEB_SERVICE_TLS_CERTIFICATE_PASSWORD");
+                    if (!string.IsNullOrEmpty(webServiceTlsCertificatePassword))
+                        _webServiceTlsCertificatePassword = webServiceTlsCertificatePassword;
+
+                    string webServiceTlsCertificatePath = Environment.GetEnvironmentVariable("DNS_SERVER_WEB_SERVICE_TLS_CERTIFICATE_PATH");
+                    if (!string.IsNullOrEmpty(webServiceTlsCertificatePath))
+                    {
+                        _webServiceTlsCertificatePath = webServiceTlsCertificatePath;
+
+                        string webServiceTlsCertificateAbsolutePath = _log.ConvertToAbsolutePath(_webServiceTlsCertificatePath);
+
+                        try
+                        {
+                            LoadWebServiceTlsCertificate(webServiceTlsCertificateAbsolutePath, _webServiceTlsCertificatePassword);
+                        }
+                        catch (Exception ex)
+                        {
+                            _log.Write("DNS Server encountered an error while loading Web Service TLS certificate: " + webServiceTlsCertificateAbsolutePath, ex);
+                        }
+
+                        StartTlsCertificateUpdateTimer();
+                    }
+
+                    string webServiceUseSelfSignedTlsCertificate = Environment.GetEnvironmentVariable("DNS_SERVER_WEB_SERVICE_USE_SELF_SIGNED_CERT");
+                    if (!string.IsNullOrEmpty(webServiceUseSelfSignedTlsCertificate))
+                    {
+                        _webServiceUseSelfSignedTlsCertificate = bool.Parse(webServiceUseSelfSignedTlsCertificate);
+
+                        if (_webServiceUseSelfSignedTlsCertificate && !File.Exists(Path.Combine(_configFolder, "dns.config")))
+                        {
+                            //read DNS server domain name here to generate self signed cert
+                            string serverDomain = Environment.GetEnvironmentVariable("DNS_SERVER_DOMAIN");
+                            if (!string.IsNullOrEmpty(serverDomain))
+                                _dnsServer.ServerDomain = serverDomain;
+                        }
+
+                        CheckAndLoadSelfSignedCertificate(false, false);
+                    }
+
+                    string webServiceHttpToTlsRedirect = Environment.GetEnvironmentVariable("DNS_SERVER_WEB_SERVICE_HTTP_TO_TLS_REDIRECT");
+                    if (!string.IsNullOrEmpty(webServiceHttpToTlsRedirect))
+                        _webServiceHttpToTlsRedirect = bool.Parse(webServiceHttpToTlsRedirect);
+
+                    string webServiceReverseProxyAddresses = Environment.GetEnvironmentVariable("DNS_SERVER_WEB_SERVICE_REVERSE_PROXY_ADDRESSES");
+                    if (!string.IsNullOrEmpty(webServiceReverseProxyAddresses))
+                        _webServiceReverseProxyAddresses = webServiceReverseProxyAddresses.Split(NetworkAccessControl.Parse, ',');
+                }
+
+                lock (_saveLock)
+                {
+                    SaveConfigFileInternal();
+                }
+            }
+            catch (Exception ex)
+            {
+                _log.Write("DNS Server encountered an error while loading Web Service config file: " + webServiceConfigFile, ex);
+                _log.Write("Note: You may try deleting the Web Service config file to fix this issue. However, you will lose Web Service settings but, other data wont be affected.");
+                throw;
+            }
+        }
+
+        public void LoadConfig(Stream s)
+        {
+            lock (_saveLock)
+            {
+                ReadConfigFrom(s);
+
+                SaveConfigFileInternal();
+                _pendingSave = false;
+            }
+        }
+
+        private void CreateForwarderZoneToDisableDnssecForNTP()
+        {
+            if (Environment.OSVersion.Platform == PlatformID.Unix)
+            {
+                //adding Negative Trust Anchor (NTA) for ntp.org so that systems with no real-time clock can sync time
+                string ntpDomain = "ntp.org";
+                string fwdRecordComments = "Negative Trust Anchor for ntp.org to allow systems with no real-time clock to sync time.";
+
+                if (_dnsServer.AuthZoneManager.CreateForwarderZone(ntpDomain, DnsTransportProtocol.Udp, "this-server", false, DnsForwarderRecordProxyType.DefaultProxy, null, 0, null, null, fwdRecordComments) is not null)
+                {
+                    //set permissions
+                    _authManager.SetPermission(PermissionSection.Zones, ntpDomain, _authManager.GetGroup(Group.ADMINISTRATORS), PermissionFlag.ViewModifyDelete);
+                    _authManager.SetPermission(PermissionSection.Zones, ntpDomain, _authManager.GetGroup(Group.DNS_ADMINISTRATORS), PermissionFlag.ViewModifyDelete);
+                    _authManager.SaveConfigFile();
+                }
+            }
+        }
+
+        private void SaveConfigFileInternal()
+        {
+            string tmpConfigFile = Path.Combine(_configFolder, "webservice.tmp");
+            string configFile = Path.Combine(_configFolder, "webservice.config");
+
+            using (FileStream fS = new FileStream(tmpConfigFile, FileMode.Create, FileAccess.Write))
+            {
+                WriteConfigTo(fS);
+            }
+
+            File.Move(tmpConfigFile, configFile, true);
+
+            _log.Write("Web Service config file was saved: " + configFile);
+        }
+
+        public void SaveConfigFile()
+        {
+            lock (_saveLock)
+            {
+                if (_pendingSave)
+                    return;
+
+                _pendingSave = true;
+                _saveTimer.Change(SAVE_TIMER_INITIAL_INTERVAL, Timeout.Infinite);
+            }
+        }
+
+        private void InspectAndFixZonePermissions()
+        {
+            Permission permission = _authManager.GetPermission(PermissionSection.Zones);
+            if (permission is null)
+                throw new DnsWebServiceException("Failed to read 'Zones' permissions: auth.config file is probably corrupt.");
+
+            bool saveConfig = false;
+
+            IReadOnlyDictionary<string, Permission> subItemPermissions = permission.SubItemPermissions;
+
+            //remove ghost permissions
+            foreach (KeyValuePair<string, Permission> subItemPermission in subItemPermissions)
+            {
+                string zoneName = subItemPermission.Key;
+
+                if (_dnsServer.AuthZoneManager.GetAuthZoneInfo(zoneName) is null)
+                {
+                    permission.RemoveAllSubItemPermissions(zoneName); //no such zone exists; remove permissions
+                    saveConfig = true;
+                }
+            }
+
+            //add missing admin permissions
+            IReadOnlyList<AuthZoneInfo> zones = _dnsServer.AuthZoneManager.GetAllZones();
+            Group admins = _authManager.GetGroup(Group.ADMINISTRATORS);
+            if (admins is null)
+                throw new DnsWebServiceException("Failed to find 'Administrators' group: auth.config file is probably corrupt.");
+
+            Group dnsAdmins = _authManager.GetGroup(Group.DNS_ADMINISTRATORS);
+            if (dnsAdmins is null)
+                throw new DnsWebServiceException("Failed to find 'DNS Administrators' group: auth.config file is probably corrupt.");
+
+            foreach (AuthZoneInfo zone in zones)
+            {
+                Permission zonePermission = _authManager.GetPermission(PermissionSection.Zones, zone.Name);
+
+                if ((zonePermission is null) || !zonePermission.GroupPermissions.TryGetValue(admins, out PermissionFlag adminsPermission) || (adminsPermission != PermissionFlag.ViewModifyDelete))
+                {
+                    _authManager.SetPermission(PermissionSection.Zones, zone.Name, admins, PermissionFlag.ViewModifyDelete);
+                    saveConfig = true;
+                }
+
+                if ((zonePermission is null) || !zonePermission.GroupPermissions.TryGetValue(dnsAdmins, out PermissionFlag dnsAdminsPermission) || (dnsAdminsPermission != PermissionFlag.ViewModifyDelete))
+                {
+                    _authManager.SetPermission(PermissionSection.Zones, zone.Name, dnsAdmins, PermissionFlag.ViewModifyDelete);
+                    saveConfig = true;
+                }
+            }
+
+            if (saveConfig)
+                _authManager.SaveConfigFile();
+        }
+
+        private void ReadConfigFrom(Stream s)
+        {
+            if (Encoding.ASCII.GetString(s.ReadExactly(2)) != "WC") //format
+                throw new InvalidDataException("Web Service config file format is invalid.");
+
+            BinaryReader bR = new BinaryReader(s);
+
+            int version = bR.ReadByte();
+            if (version > 4)
+                throw new InvalidDataException("Web Service config version not supported.");
+
+            _webServiceHttpPort = bR.ReadInt32();
+            _webServiceTlsPort = bR.ReadInt32();
+
+            {
+                IPAddress[] webServiceLocalAddresses;
+
+                int count = bR.ReadByte();
+                if (count > 0)
+                {
+                    IPAddress[] localAddresses = new IPAddress[count];
+
+                    for (int i = 0; i < count; i++)
+                        localAddresses[i] = IPAddressExtensions.ReadFrom(bR);
+
+                    webServiceLocalAddresses = localAddresses;
+                }
+                else
+                {
+                    webServiceLocalAddresses = [IPAddress.Any, IPAddress.IPv6Any];
+                }
+
+                _webServiceLocalAddresses = webServiceLocalAddresses;
+            }
+
+            if (version >= 3)
+            {
+                _webServiceEnableHttpUnixSocket = bR.ReadBoolean();
+
+                _webServiceHttpUnixSocket = s.ReadShortString();
+                if (_webServiceHttpUnixSocket.Length == 0)
+                    _webServiceHttpUnixSocket = null;
+            }
+            else
+            {
+                _webServiceEnableHttpUnixSocket = false;
+                _webServiceHttpUnixSocket = null;
+            }
+
+            if (version >= 4)
+            {
+                _webServiceEnableTlsUnixSocket = bR.ReadBoolean();
+
+                _webServiceTlsUnixSocket = s.ReadShortString();
+                if (_webServiceTlsUnixSocket.Length == 0)
+                    _webServiceTlsUnixSocket = null;
+            }
+            else
+            {
+                _webServiceEnableTlsUnixSocket = false;
+                _webServiceTlsUnixSocket = null;
+            }
+
+            _webServiceEnableTls = bR.ReadBoolean();
+            _webServiceEnableHttp3 = bR.ReadBoolean();
+            _webServiceHttpToTlsRedirect = bR.ReadBoolean();
+            _webServiceUseSelfSignedTlsCertificate = bR.ReadBoolean();
+
+            if (version >= 2)
+            {
+                _webServiceReverseProxyAddresses = AuthZoneInfo.ReadNetworkACLFrom(bR);
+            }
+            else
+            {
+                _webServiceReverseProxyAddresses =
+                    [
+                        new NetworkAccessControl(IPAddress.Parse("127.0.0.0"), 8),
+                        new NetworkAccessControl(IPAddress.Parse("10.0.0.0"), 8),
+                        new NetworkAccessControl(IPAddress.Parse("100.64.0.0"), 10),
+                        new NetworkAccessControl(IPAddress.Parse("169.254.0.0"), 16),
+                        new NetworkAccessControl(IPAddress.Parse("172.16.0.0"), 12),
+                        new NetworkAccessControl(IPAddress.Parse("192.168.0.0"), 16),
+                        new NetworkAccessControl(IPAddress.Parse("2000::"), 3, true),
+                        new NetworkAccessControl(IPAddress.IPv6Any, 0)
+                    ];
+            }
+
+            _webServiceTlsCertificatePath = s.ReadShortString();
+            _webServiceTlsCertificatePassword = s.ReadShortString();
+
+            if (_webServiceTlsCertificatePath.Length == 0)
+                _webServiceTlsCertificatePath = null;
+
+            if (_webServiceTlsCertificatePath is null)
+            {
+                StopTlsCertificateUpdateTimer();
+            }
+            else
+            {
+                string webServiceTlsCertificateAbsolutePath = _log.ConvertToAbsolutePath(_webServiceTlsCertificatePath);
+
+                try
+                {
+                    LoadWebServiceTlsCertificate(webServiceTlsCertificateAbsolutePath, _webServiceTlsCertificatePassword);
+                }
+                catch (Exception ex)
+                {
+                    _log.Write("DNS Server encountered an error while loading Web Service TLS certificate: " + webServiceTlsCertificateAbsolutePath, ex);
+                }
+
+                StartTlsCertificateUpdateTimer();
+            }
+
+            CheckAndLoadSelfSignedCertificate(false, false);
+
+            _webServiceRealIpHeader = s.ReadShortString();
+
+            if (version >= 3)
+                _webServiceCspFrameAncestorsHeader = s.ReadShortString();
+            else
+                _webServiceCspFrameAncestorsHeader = "'none'";
+        }
+
+        private void WriteConfigTo(Stream s)
+        {
+            BinaryWriter bW = new BinaryWriter(s);
+
+            bW.Write(Encoding.ASCII.GetBytes("WC")); //format
+            bW.Write((byte)4); //version
+
+            bW.Write(_webServiceHttpPort);
+            bW.Write(_webServiceTlsPort);
+
+            {
+                bW.Write(Convert.ToByte(_webServiceLocalAddresses.Count));
+
+                foreach (IPAddress localAddress in _webServiceLocalAddresses)
+                    localAddress.WriteTo(bW);
+            }
+
+            bW.Write(_webServiceEnableHttpUnixSocket);
+            s.WriteShortString(_webServiceHttpUnixSocket ?? "");
+
+            bW.Write(_webServiceEnableTlsUnixSocket);
+            s.WriteShortString(_webServiceTlsUnixSocket ?? "");
+
+            bW.Write(_webServiceEnableTls);
+            bW.Write(_webServiceEnableHttp3);
+            bW.Write(_webServiceHttpToTlsRedirect);
+            bW.Write(_webServiceUseSelfSignedTlsCertificate);
+
+            AuthZoneInfo.WriteNetworkACLTo(_webServiceReverseProxyAddresses, bW);
+
+            if (_webServiceTlsCertificatePath is null)
+                s.WriteShortString(string.Empty);
+            else
+                s.WriteShortString(_webServiceTlsCertificatePath);
+
+            if (_webServiceTlsCertificatePassword is null)
+                s.WriteShortString(string.Empty);
+            else
+                s.WriteShortString(_webServiceTlsCertificatePassword);
+
+            s.WriteShortString(_webServiceRealIpHeader);
+            s.WriteShortString(_webServiceCspFrameAncestorsHeader);
+        }
+
+        #endregion
+
+        #region backup and restore config
+
+        internal async Task BackupConfigAsync(Stream zipStream, bool authConfig, bool clusterConfig, bool webServiceSettings, bool dnsSettings, bool logSettings, bool zones, bool allowedZones, bool blockedZones, bool blockLists, bool apps, bool scopes, bool stats, bool logs, bool isConfigTransfer = false, DateTime ifModifiedSince = default, ICollection<string> includeZones = null)
+        {
+            await using (ZipArchive backupZip = new ZipArchive(zipStream, ZipArchiveMode.Create, true, Encoding.UTF8))
+            {
+                if (authConfig)
+                {
+                    string authConfigFile = Path.Combine(_configFolder, "auth.config");
+
+                    if (File.Exists(authConfigFile) && (File.GetLastWriteTimeUtc(authConfigFile) > ifModifiedSince))
+                        backupZip.CreateEntryFromFile(authConfigFile, "auth.config");
+                }
+
+                if (clusterConfig && !isConfigTransfer)
+                {
+                    string clusterConfigFile = Path.Combine(_configFolder, "cluster.config");
+
+                    if (File.Exists(clusterConfigFile))
+                        backupZip.CreateEntryFromFile(clusterConfigFile, "cluster.config");
+                }
+
+                if (webServiceSettings && !isConfigTransfer)
+                {
+                    string webServiceConfigFile = Path.Combine(_configFolder, "webservice.config");
+
+                    if (File.Exists(webServiceConfigFile) && (File.GetLastWriteTimeUtc(webServiceConfigFile) > ifModifiedSince))
+                        backupZip.CreateEntryFromFile(webServiceConfigFile, "webservice.config");
+
+                    //backup web service cert
+                    if (!isConfigTransfer && !string.IsNullOrEmpty(_webServiceTlsCertificatePath))
+                    {
+                        string webServiceTlsCertificatePath = _log.ConvertToAbsolutePath(_webServiceTlsCertificatePath);
+
+                        if (File.Exists(webServiceTlsCertificatePath) && webServiceTlsCertificatePath.StartsWith(_configFolder.TrimEnd(['/', '\\']) + Path.DirectorySeparatorChar, Environment.OSVersion.Platform == PlatformID.Win32NT ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+                        {
+                            string entryName = _log.ConvertToRelativePath(webServiceTlsCertificatePath).Replace('\\', '/');
+                            backupZip.CreateEntryFromFile(webServiceTlsCertificatePath, entryName);
+                        }
+                    }
+                }
+
+                if (dnsSettings)
+                {
+                    string dnsConfigFile = Path.Combine(_configFolder, "dns.config");
+
+                    if (File.Exists(dnsConfigFile) && (File.GetLastWriteTimeUtc(dnsConfigFile) > ifModifiedSince))
+                        backupZip.CreateEntryFromFile(dnsConfigFile, "dns.config");
+
+                    //backup optional protocols cert
+                    if (!isConfigTransfer && !string.IsNullOrEmpty(_dnsServer.DnsTlsCertificatePath))
+                    {
+                        string dnsTlsCertificatePath = _log.ConvertToAbsolutePath(_dnsServer.DnsTlsCertificatePath);
+
+                        if (File.Exists(dnsTlsCertificatePath) && dnsTlsCertificatePath.StartsWith(_configFolder.TrimEnd(['/', '\\']) + Path.DirectorySeparatorChar, Environment.OSVersion.Platform == PlatformID.Win32NT ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+                        {
+                            string entryName = _log.ConvertToRelativePath(dnsTlsCertificatePath).Replace('\\', '/');
+                            backupZip.CreateEntryFromFile(dnsTlsCertificatePath, entryName);
+                        }
+                    }
+                }
+
+                if (logSettings && !isConfigTransfer)
+                {
+                    string logConfigFile = Path.Combine(_configFolder, "log.config");
+
+                    if (File.Exists(logConfigFile) && (File.GetLastWriteTimeUtc(logConfigFile) > ifModifiedSince))
+                        backupZip.CreateEntryFromFile(logConfigFile, "log.config");
+                }
+
+                if (zones)
+                {
+                    if (isConfigTransfer)
+                    {
+                        //backup Primary zone DNSSEC private keys that are member zone of the cluster catalog zone
+                        AuthZoneInfo clusterCatalogZoneInfo = _dnsServer.AuthZoneManager.GetAuthZoneInfo("cluster-catalog." + _clusterManager.ClusterDomain);
+                        if ((clusterCatalogZoneInfo is not null) && (clusterCatalogZoneInfo.Type == AuthZoneType.Catalog))
+                        {
+                            IReadOnlyCollection<string> memberZoneNames = (clusterCatalogZoneInfo.ApexZone as CatalogZone).GetAllMemberZoneNames();
+
+                            foreach (string memberZoneName in memberZoneNames)
+                            {
+                                AuthZoneInfo memberZoneInfo = _dnsServer.AuthZoneManager.GetAuthZoneInfo(memberZoneName);
+                                if (memberZoneInfo is null)
+                                    continue; //no such zone exists; ignore
+
+                                if (memberZoneInfo.Type != AuthZoneType.Primary)
+                                    continue; //not a Primary zone; ignore
+
+                                if (memberZoneInfo.ApexZone.DnssecStatus == AuthZoneDnssecStatus.Unsigned)
+                                    continue; //not a DNSSEC signed zone; ignore
+
+                                IReadOnlyCollection<DnssecPrivateKey> dnssecPrivateKeys = memberZoneInfo.DnssecPrivateKeys;
+                                bool includePrivateKeys = false;
+
+                                if ((includeZones is not null) && includeZones.Contains(memberZoneInfo.Name))
+                                {
+                                    includePrivateKeys = true;
+                                }
+                                else
+                                {
+                                    foreach (DnssecPrivateKey dnssecPrivateKey in dnssecPrivateKeys)
+                                    {
+                                        if (dnssecPrivateKey.StateChangedOn > ifModifiedSince)
+                                        {
+                                            //found a changed key
+                                            includePrivateKeys = true;
+                                            break;
+                                        }
+                                    }
+                                }
+
+                                if (includePrivateKeys)
+                                {
+                                    using (MemoryStream mS = new MemoryStream(4096))
+                                    {
+                                        AuthZoneInfo.WriteDnssecPrivateKeysTo(dnssecPrivateKeys, new BinaryWriter(mS));
+
+                                        mS.Position = 0;
+
+                                        //create zip entry
+                                        ZipArchiveEntry entry = backupZip.CreateEntry("zones/" + memberZoneName + ".keys", CompressionLevel.Optimal);
+                                        await using (Stream entryStream = entry.Open())
+                                        {
+                                            await mS.CopyToAsync(entryStream);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        //backup zone files
+                        string[] zoneFiles = Directory.GetFiles(Path.Combine(_configFolder, "zones"), "*.zone", SearchOption.TopDirectoryOnly);
+                        foreach (string zoneFile in zoneFiles)
+                        {
+                            string entryName = "zones/" + Path.GetFileName(zoneFile);
+                            backupZip.CreateEntryFromFile(zoneFile, entryName);
+                        }
+                    }
+                }
+
+                if (allowedZones)
+                {
+                    string allowedZonesFile = Path.Combine(_configFolder, "allowed.config");
+
+                    if (File.Exists(allowedZonesFile) && (File.GetLastWriteTimeUtc(allowedZonesFile) > ifModifiedSince))
+                        backupZip.CreateEntryFromFile(allowedZonesFile, "allowed.config");
+                }
+
+                if (blockedZones)
+                {
+                    string blockedZonesFile = Path.Combine(_configFolder, "blocked.config");
+
+                    if (File.Exists(blockedZonesFile) && (File.GetLastWriteTimeUtc(blockedZonesFile) > ifModifiedSince))
+                        backupZip.CreateEntryFromFile(blockedZonesFile, "blocked.config");
+                }
+
+                if (blockLists)
+                {
+                    string blockListConfigFile = Path.Combine(_configFolder, "blocklist.config");
+
+                    if (File.Exists(blockListConfigFile) && (File.GetLastWriteTimeUtc(blockListConfigFile) > ifModifiedSince))
+                        backupZip.CreateEntryFromFile(blockListConfigFile, "blocklist.config");
+
+                    if (!isConfigTransfer)
+                    {
+                        string[] blockListFiles = Directory.GetFiles(Path.Combine(_configFolder, "blocklists"), "*", SearchOption.TopDirectoryOnly);
+                        foreach (string blockListFile in blockListFiles)
+                        {
+                            string entryName = "blocklists/" + Path.GetFileName(blockListFile);
+                            backupZip.CreateEntryFromFile(blockListFile, entryName);
+                        }
+                    }
+                }
+
+                if (apps)
+                {
+                    if (isConfigTransfer)
+                    {
+                        string[] appDirectories = Directory.GetDirectories(Path.Combine(_configFolder, "apps"), "*", SearchOption.TopDirectoryOnly);
+                        foreach (string appDirectory in appDirectories)
+                        {
+                            string applicationName = Path.GetFileName(appDirectory);
+                            string applicationZipFile = Path.Combine(appDirectory, applicationName + ".zip");
+                            string configFile = Path.Combine(appDirectory, "dnsApp.config");
+                            bool fileAdded = false;
+
+                            if (File.Exists(applicationZipFile) && (File.GetLastWriteTimeUtc(applicationZipFile) > ifModifiedSince))
+                            {
+                                string entryName = "apps/" + applicationName + "/" + applicationName + ".zip";
+                                backupZip.CreateEntryFromFile(applicationZipFile, entryName);
+                                fileAdded = true;
+                            }
+
+                            if (File.Exists(configFile) && (File.GetLastWriteTimeUtc(configFile) > ifModifiedSince))
+                            {
+                                string entryName = "apps/" + applicationName + "/dnsApp.config";
+                                backupZip.CreateEntryFromFile(configFile, entryName);
+                                fileAdded = true;
+                            }
+
+                            if (!fileAdded)
+                                _ = backupZip.CreateEntry("apps/" + applicationName + "/.exists", CompressionLevel.Optimal);
+                        }
+                    }
+                    else
+                    {
+                        string[] appFiles = Directory.GetFiles(Path.Combine(_configFolder, "apps"), "*", SearchOption.AllDirectories);
+                        foreach (string appFile in appFiles)
+                        {
+                            string entryName = appFile.Substring(_configFolder.Length);
+
+                            if (Path.DirectorySeparatorChar != '/')
+                                entryName = entryName.Replace(Path.DirectorySeparatorChar, '/');
+
+                            entryName = entryName.TrimStart('/');
+
+                            await CreateBackupEntryFromSharedFileAsync(backupZip, appFile, entryName);
+                        }
+                    }
+                }
+
+                if (scopes && !isConfigTransfer)
+                {
+                    string[] scopeFiles = Directory.GetFiles(Path.Combine(_configFolder, "scopes"), "*.scope", SearchOption.TopDirectoryOnly);
+                    foreach (string scopeFile in scopeFiles)
+                    {
+                        string entryName = "scopes/" + Path.GetFileName(scopeFile);
+                        backupZip.CreateEntryFromFile(scopeFile, entryName);
+                    }
+                }
+
+                if (stats && !isConfigTransfer)
+                {
+                    string[] hourlyStatsFiles = Directory.GetFiles(Path.Combine(_configFolder, "stats"), "*.stat", SearchOption.TopDirectoryOnly);
+                    foreach (string hourlyStatsFile in hourlyStatsFiles)
+                    {
+                        string entryName = "stats/" + Path.GetFileName(hourlyStatsFile);
+                        backupZip.CreateEntryFromFile(hourlyStatsFile, entryName);
+                    }
+
+                    string[] dailyStatsFiles = Directory.GetFiles(Path.Combine(_configFolder, "stats"), "*.dstat", SearchOption.TopDirectoryOnly);
+                    foreach (string dailyStatsFile in dailyStatsFiles)
+                    {
+                        string entryName = "stats/" + Path.GetFileName(dailyStatsFile);
+                        backupZip.CreateEntryFromFile(dailyStatsFile, entryName);
+                    }
+                }
+
+                if (logs && !isConfigTransfer)
+                {
+                    string[] logFiles = Directory.GetFiles(_log.LogFolderAbsolutePath, "*.log", SearchOption.TopDirectoryOnly);
+                    foreach (string logFile in logFiles)
+                    {
+                        string entryName = "logs/" + Path.GetFileName(logFile);
+
+                        if (logFile.Equals(_log.CurrentLogFile, StringComparison.OrdinalIgnoreCase))
+                        {
+                            await CreateBackupEntryFromSharedFileAsync(backupZip, logFile, entryName);
+                        }
+                        else
+                        {
+                            backupZip.CreateEntryFromFile(logFile, entryName);
+                        }
+                    }
+                }
+            }
+        }
+
+        internal async Task RestoreConfigAsync(Stream zipStream, bool authConfig, bool clusterConfig, bool webServiceSettings, bool dnsSettings, bool logSettings, bool zones, bool allowedZones, bool blockedZones, bool blockLists, bool apps, bool scopes, bool stats, bool logs, bool deleteExistingFiles, UserSession implantSession = null, bool isConfigTransfer = false)
+        {
+            await using (ZipArchive backupZip = new ZipArchive(zipStream, ZipArchiveMode.Read, false, Encoding.UTF8))
+            {
+                bool restartWebService = false;
+
+                try
+                {
+                    if (logSettings && !isConfigTransfer)
+                    {
+                        ZipArchiveEntry entry = backupZip.GetEntry("log.config");
+                        if (entry is not null)
+                        {
+                            //dynamically load and apply logger config
+                            await using (Stream stream = entry.Open())
+                            {
+                                _log.LoadConfig(stream);
+                            }
+                        }
+                    }
+
+                    if (logs && !isConfigTransfer)
+                    {
+                        _log.BulkManipulateLogFiles(async delegate ()
+                        {
+                            if (deleteExistingFiles)
+                            {
+                                //delete existing log files
+                                string[] logFiles = Directory.GetFiles(_log.LogFolderAbsolutePath, "*.log", SearchOption.TopDirectoryOnly);
+
+                                foreach (string logFile in logFiles)
+                                {
+                                    try
+                                    {
+                                        File.Delete(logFile);
+                                    }
+                                    catch (Exception ex)
+                                    {
+                                        _log.Write(ex);
+                                    }
+                                }
+                            }
+
+                            //extract log files from backup
+                            foreach (ZipArchiveEntry entry in backupZip.Entries)
+                            {
+                                if (entry.FullName.StartsWith("logs/", StringComparison.Ordinal))
+                                {
+                                    try
+                                    {
+                                        await entry.ExtractToFileAsync(Path.Combine(_log.LogFolderAbsolutePath, entry.Name), true);
+                                    }
+                                    catch (Exception ex)
+                                    {
+                                        _log.Write(ex);
+                                    }
+                                }
+                            }
+                        });
+                    }
+
+                    if (authConfig)
+                    {
+                        ZipArchiveEntry entry = backupZip.GetEntry("auth.config");
+                        if (entry is not null)
+                        {
+                            //dynamically load and apply auth config
+                            await using (Stream stream = entry.Open())
+                            {
+                                _authManager.LoadConfig(stream, isConfigTransfer, out restartWebService, implantSession);
+                            }
+                        }
+                    }
+
+                    if (clusterConfig && !isConfigTransfer)
+                    {
+                        ZipArchiveEntry entry = backupZip.GetEntry("cluster.config");
+                        if (entry is not null)
+                        {
+                            //dynamically load and apply cluster config
+                            await using (Stream stream = entry.Open())
+                            {
+                                _clusterManager.LoadConfig(stream);
+                            }
+                        }
+                    }
+
+                    if ((webServiceSettings || dnsSettings) && !isConfigTransfer)
+                    {
+                        //extract any certs
+                        foreach (ZipArchiveEntry certEntry in backupZip.Entries)
+                        {
+                            if (certEntry.FullName.StartsWith("apps/", StringComparison.Ordinal))
+                                continue;
+
+                            if (certEntry.FullName.EndsWith(".pfx", StringComparison.OrdinalIgnoreCase) || certEntry.FullName.EndsWith(".p12", StringComparison.OrdinalIgnoreCase))
+                            {
+                                try
+                                {
+                                    string certFile = Path.GetFullPath(Path.Combine(_configFolder, certEntry.FullName));
+                                    if (!certFile.StartsWith(_configFolder.TrimEnd(['/', '\\']) + Path.DirectorySeparatorChar, Environment.OSVersion.Platform == PlatformID.Win32NT ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+                                        throw new IOException("Extracting Zip entry would have resulted in a file outside the specified destination directory.");
+
+                                    Directory.CreateDirectory(Path.GetDirectoryName(certFile));
+
+                                    await certEntry.ExtractToFileAsync(certFile, true);
+                                }
+                                catch (Exception ex)
+                                {
+                                    _log.Write(ex);
+                                }
+                            }
+                        }
+                    }
+
+                    bool updateCertInClusterPrimaryZone = false;
+
+                    if (webServiceSettings && !isConfigTransfer)
+                    {
+                        ZipArchiveEntry entry = backupZip.GetEntry("webservice.config");
+                        if (entry is not null)
+                        {
+                            //dynamically load and apply web service config
+                            await using (Stream stream = entry.Open())
+                            {
+                                LoadConfig(stream);
+                            }
+
+                            //cert may have changed so update cert in cluster primary zone when restoring
+                            updateCertInClusterPrimaryZone = true;
+                        }
+                    }
+
+                    if (dnsSettings)
+                    {
+                        ZipArchiveEntry entry = backupZip.GetEntry("dns.config");
+                        if (entry is not null)
+                        {
+                            try
+                            {
+                                //dynamically load and apply DNS settings config
+                                await using (Stream stream = entry.Open())
+                                {
+                                    _dnsServer.LoadConfig(stream, isConfigTransfer);
+                                }
+                            }
+                            catch (InvalidDataException)
+                            {
+                                if (isConfigTransfer)
+                                    throw; //config being synced; throw same exception
+
+                                //most probably an attempt to restore old config
+                                await using (Stream stream = entry.Open())
+                                {
+                                    if (!TryLoadOldConfigFrom(stream))
+                                        throw; //was not old config file so must be corrupt config file; throw same exception
+
+                                    _log.Write("Old DNS config file was restored successfully.");
+
+                                    lock (_saveLock)
+                                    {
+                                        //explicitly save webservice.config
+                                        SaveConfigFileInternal();
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (zones)
+                    {
+                        if (isConfigTransfer)
+                        {
+                            //backup DNSSEC private keys into Secondary zones that are member zone of the secondary cluster catalog zone
+                            AuthZoneInfo secondaryClusterCatalogZoneInfo = _dnsServer.AuthZoneManager.GetAuthZoneInfo("cluster-catalog." + _clusterManager.ClusterDomain);
+                            if ((secondaryClusterCatalogZoneInfo is not null) && (secondaryClusterCatalogZoneInfo.Type == AuthZoneType.SecondaryCatalog))
+                            {
+                                HashSet<string> memberZoneNames = new HashSet<string>((secondaryClusterCatalogZoneInfo.ApexZone as SecondaryCatalogZone).GetAllMemberZoneNames());
+
+                                foreach (ZipArchiveEntry entry in backupZip.Entries)
+                                {
+                                    if (!entry.FullName.StartsWith("zones/", StringComparison.Ordinal) || !entry.FullName.EndsWith(".keys", StringComparison.Ordinal))
+                                        continue;
+
+                                    string memberZoneName = Path.GetFileNameWithoutExtension(entry.Name);
+
+                                    AuthZoneInfo memberZoneInfo = _dnsServer.AuthZoneManager.GetAuthZoneInfo(memberZoneName);
+                                    if (memberZoneInfo is null)
+                                        continue; //no such zone exists; ignore
+
+                                    if (memberZoneInfo.Type != AuthZoneType.Secondary)
+                                        continue; //not a Secondary zone; ignore
+
+                                    SecondaryZone memberZone = memberZoneInfo.ApexZone as SecondaryZone;
+
+                                    if (memberZoneNames.Contains(memberZoneName))
+                                    {
+                                        //read DNSSEC private keys
+                                        IReadOnlyCollection<DnssecPrivateKey> dnssecPrivateKeys;
+
+                                        await using (Stream s = entry.Open())
+                                        {
+                                            dnssecPrivateKeys = AuthZoneInfo.ReadDnssecPrivateKeysFrom(new BinaryReader(s));
+                                        }
+
+                                        //backup DNSSEC private keys
+                                        memberZone.DnssecPrivateKeys = dnssecPrivateKeys;
+                                        _dnsServer.AuthZoneManager.SaveZoneFile(memberZoneInfo.Name);
+                                    }
+                                    else
+                                    {
+                                        //not a member zone of the secondary cluster catalog zone
+                                        if (memberZone.DnssecPrivateKeys is not null)
+                                        {
+                                            //found old backup keys; remove them
+                                            memberZone.DnssecPrivateKeys = null;
+                                            _dnsServer.AuthZoneManager.SaveZoneFile(memberZoneInfo.Name);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        else
+                        {
+                            //restore zones
+                            if (deleteExistingFiles)
+                            {
+                                //delete existing zone files
+                                string[] zoneFiles = Directory.GetFiles(Path.Combine(_configFolder, "zones"), "*.zone", SearchOption.TopDirectoryOnly);
+
+                                foreach (string zoneFile in zoneFiles)
+                                {
+                                    try
+                                    {
+                                        File.Delete(zoneFile);
+                                    }
+                                    catch (Exception ex)
+                                    {
+                                        _log.Write(ex);
+                                    }
+                                }
+                            }
+
+                            //extract zone files from backup
+                            foreach (ZipArchiveEntry entry in backupZip.Entries)
+                            {
+                                if (entry.FullName.StartsWith("zones/", StringComparison.Ordinal))
+                                {
+                                    try
+                                    {
+                                        await entry.ExtractToFileAsync(Path.Combine(_configFolder, "zones", entry.Name), true);
+                                    }
+                                    catch (Exception ex)
+                                    {
+                                        _log.Write(ex);
+                                    }
+                                }
+                            }
+
+                            //reload zones
+                            _dnsServer.AuthZoneManager.LoadAllZoneFiles();
+                            InspectAndFixZonePermissions();
+                        }
+                    }
+
+                    if (updateCertInClusterPrimaryZone)
+                    {
+                        //cert may have changed so update cert in cluster primary zone when restoring
+                        if (_clusterManager.ClusterInitialized)
+                        {
+                            try
+                            {
+                                _clusterManager.UpdateSelfNodeUrlAndCertificate();
+                            }
+                            catch (Exception ex)
+                            {
+                                _log.Write(ex);
+                            }
+                        }
+                    }
+
+                    if (allowedZones)
+                    {
+                        ZipArchiveEntry entry = backupZip.GetEntry("allowed.config");
+                        if (entry is not null)
+                        {
+                            //dynamically load and apply allowed zones config
+                            await using (Stream stream = entry.Open())
+                            {
+                                _dnsServer.AllowedZoneManager.LoadAllowedZone(stream);
+                            }
+                        }
+                    }
+
+                    if (blockedZones)
+                    {
+                        ZipArchiveEntry entry = backupZip.GetEntry("blocked.config");
+                        if (entry is not null)
+                        {
+                            //dynamically load and apply blocked zones config
+                            await using (Stream stream = entry.Open())
+                            {
+                                _dnsServer.BlockedZoneManager.LoadBlockedZone(stream);
+                            }
+                        }
+                    }
+
+                    if (blockLists)
+                    {
+                        if (!isConfigTransfer)
+                        {
+                            if (deleteExistingFiles)
+                            {
+                                //delete existing block list files
+                                string[] blockListFiles = Directory.GetFiles(Path.Combine(_configFolder, "blocklists"), "*", SearchOption.TopDirectoryOnly);
+
+                                foreach (string blockListFile in blockListFiles)
+                                {
+                                    try
+                                    {
+                                        File.Delete(blockListFile);
+                                    }
+                                    catch (Exception ex)
+                                    {
+                                        _log.Write(ex);
+                                    }
+                                }
+                            }
+
+                            //extract block list files from backup
+                            foreach (ZipArchiveEntry entry in backupZip.Entries)
+                            {
+                                if (entry.FullName.StartsWith("blocklists/", StringComparison.Ordinal))
+                                {
+                                    try
+                                    {
+                                        await entry.ExtractToFileAsync(Path.Combine(_configFolder, "blocklists", entry.Name), true);
+                                    }
+                                    catch (IOException)
+                                    {
+                                        //ignore since file may be loading in another thread
+                                    }
+                                    catch (Exception ex)
+                                    {
+                                        _log.Write(ex);
+                                    }
+                                }
+                            }
+                        }
+
+                        ZipArchiveEntry blockListConfigEntry = backupZip.GetEntry("blocklist.config");
+                        if (blockListConfigEntry is not null)
+                        {
+                            //dynamically load and apply block list config
+                            await using (Stream stream = blockListConfigEntry.Open())
+                            {
+                                _dnsServer.BlockListZoneManager.LoadConfig(stream, isConfigTransfer);
+                            }
+                        }
+                    }
+
+                    if (apps)
+                    {
+                        if (isConfigTransfer)
+                        {
+                            //install or update app from zip
+                            foreach (ZipArchiveEntry entry in backupZip.Entries)
+                            {
+                                if (!entry.FullName.StartsWith("apps/", StringComparison.Ordinal))
+                                    continue;
+
+                                string[] fullNameParts = entry.FullName.Split('/');
+                                if (fullNameParts.Length < 3)
+                                    continue;
+
+                                string applicationName = fullNameParts[1];
+                                string applicationZipFile = fullNameParts[2];
+
+                                if (!applicationZipFile.Equals(applicationName + ".zip", StringComparison.Ordinal))
+                                    continue;
+
+                                if (_dnsServer.DnsApplicationManager.Applications.TryGetValue(applicationName, out _))
+                                {
+                                    //update existing app
+                                    await using (Stream s = entry.Open())
+                                    {
+                                        await _dnsServer.DnsApplicationManager.UpdateApplicationAsync(applicationName, s);
+                                    }
+                                }
+                                else
+                                {
+                                    //install new app
+                                    await using (Stream s = entry.Open())
+                                    {
+                                        await _dnsServer.DnsApplicationManager.InstallApplicationAsync(applicationName, s);
+                                    }
+                                }
+                            }
+
+                            //update app config
+                            foreach (ZipArchiveEntry entry in backupZip.Entries)
+                            {
+                                if (!entry.FullName.StartsWith("apps/", StringComparison.Ordinal))
+                                    continue;
+
+                                string[] fullNameParts = entry.FullName.Split('/');
+                                if (fullNameParts.Length < 3)
+                                    continue;
+
+                                string applicationName = fullNameParts[1];
+                                string configFile = fullNameParts[2];
+
+                                if (!configFile.Equals("dnsApp.config", StringComparison.Ordinal))
+                                    continue;
+
+                                if (_dnsServer.DnsApplicationManager.Applications.TryGetValue(applicationName, out DnsApplication application))
+                                {
+                                    string config;
+
+                                    await using (Stream s = entry.Open())
+                                    {
+                                        using (StreamReader sR = new StreamReader(s, true))
+                                        {
+                                            config = await sR.ReadToEndAsync();
+                                        }
+                                    }
+
+                                    try
+                                    {
+                                        await application.SetConfigAsync(config);
+                                    }
+                                    catch (Exception ex)
+                                    {
+                                        _log.Write(ex);
+                                    }
+                                }
+                            }
+
+                            //remove apps that are not in the zip file
+                            HashSet<string> existingApplications = new HashSet<string>();
+
+                            foreach (ZipArchiveEntry entry in backupZip.Entries)
+                            {
+                                if (!entry.FullName.StartsWith("apps/", StringComparison.Ordinal))
+                                    continue;
+
+                                string[] fullNameParts = entry.FullName.Split('/');
+                                if (fullNameParts.Length < 2)
+                                    continue;
+
+                                string applicationName = fullNameParts[1];
+
+                                existingApplications.Add(applicationName);
+                            }
+
+                            foreach (KeyValuePair<string, DnsApplication> application in _dnsServer.DnsApplicationManager.Applications)
+                            {
+                                if (!existingApplications.Contains(application.Key))
+                                    await _dnsServer.DnsApplicationManager.UninstallApplicationAsync(application.Key);
+                            }
+                        }
+                        else
+                        {
+                            //unload apps
+                            await _dnsServer.DnsApplicationManager.UnloadAllApplicationsAsync();
+
+                            if (deleteExistingFiles)
+                            {
+                                //delete existing apps
+                                string appFolder = Path.Combine(_configFolder, "apps");
+                                if (Directory.Exists(appFolder))
+                                {
+                                    try
+                                    {
+                                        Directory.Delete(appFolder, true);
+                                    }
+                                    catch (Exception ex)
+                                    {
+                                        _log.Write(ex);
+                                    }
+                                }
+
+                                //create apps folder
+                                Directory.CreateDirectory(appFolder);
+                            }
+
+                            //extract apps files from backup
+                            foreach (ZipArchiveEntry entry in backupZip.Entries)
+                            {
+                                if (entry.FullName.StartsWith("apps/", StringComparison.Ordinal))
+                                {
+                                    string filePath = Path.GetFullPath(Path.Combine(_configFolder, entry.FullName));
+                                    if (!filePath.StartsWith(_configFolder.TrimEnd(['/', '\\']) + Path.DirectorySeparatorChar, Environment.OSVersion.Platform == PlatformID.Win32NT ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+                                        throw new IOException("Extracting Zip entry would have resulted in a file outside the specified destination directory.");
+
+                                    if ((entry.Length == 0) && (entry.Name.Length == 0) && entry.FullName.EndsWith('/'))
+                                    {
+                                        //directory entry
+                                        Directory.CreateDirectory(filePath);
+                                    }
+                                    else
+                                    {
+                                        //file entry
+                                        Directory.CreateDirectory(Path.GetDirectoryName(filePath));
+
+                                        try
+                                        {
+                                            await entry.ExtractToFileAsync(filePath, true);
+                                        }
+                                        catch (Exception ex)
+                                        {
+                                            _log.Write(ex);
+                                        }
+                                    }
+                                }
+                            }
+
+                            //reload apps
+                            await _dnsServer.DnsApplicationManager.LoadAllApplicationsAsync();
+                        }
+                    }
+
+                    if (scopes && !isConfigTransfer)
+                    {
+                        //stop dhcp server
+                        _dhcpServer.Stop();
+
+                        try
+                        {
+                            if (deleteExistingFiles)
+                            {
+                                //delete existing scope files
+                                string[] scopeFiles = Directory.GetFiles(Path.Combine(_configFolder, "scopes"), "*.scope", SearchOption.TopDirectoryOnly);
+
+                                foreach (string scopeFile in scopeFiles)
+                                {
+                                    try
+                                    {
+                                        File.Delete(scopeFile);
+                                    }
+                                    catch (Exception ex)
+                                    {
+                                        _log.Write(ex);
+                                    }
+                                }
+                            }
+
+                            //extract scope files from backup
+                            foreach (ZipArchiveEntry entry in backupZip.Entries)
+                            {
+                                if (entry.FullName.StartsWith("scopes/", StringComparison.Ordinal))
+                                {
+                                    try
+                                    {
+                                        await entry.ExtractToFileAsync(Path.Combine(_configFolder, "scopes", entry.Name), true);
+                                    }
+                                    catch (Exception ex)
+                                    {
+                                        _log.Write(ex);
+                                    }
+                                }
+                            }
+                        }
+                        finally
+                        {
+                            //start dhcp server
+                            _dhcpServer.Start();
+                        }
+                    }
+
+                    if (stats && !isConfigTransfer)
+                    {
+                        if (deleteExistingFiles)
+                        {
+                            //delete existing stats files
+                            string[] hourlyStatsFiles = Directory.GetFiles(Path.Combine(_configFolder, "stats"), "*.stat", SearchOption.TopDirectoryOnly);
+
+                            foreach (string hourlyStatsFile in hourlyStatsFiles)
+                            {
+                                try
+                                {
+                                    File.Delete(hourlyStatsFile);
+                                }
+                                catch (Exception ex)
+                                {
+                                    _log.Write(ex);
+                                }
+                            }
+
+                            string[] dailyStatsFiles = Directory.GetFiles(Path.Combine(_configFolder, "stats"), "*.dstat", SearchOption.TopDirectoryOnly);
+
+                            foreach (string dailyStatsFile in dailyStatsFiles)
+                            {
+                                try
+                                {
+                                    File.Delete(dailyStatsFile);
+                                }
+                                catch (Exception ex)
+                                {
+                                    _log.Write(ex);
+                                }
+                            }
+                        }
+
+                        //extract stats files from backup
+                        foreach (ZipArchiveEntry entry in backupZip.Entries)
+                        {
+                            if (entry.FullName.StartsWith("stats/", StringComparison.Ordinal))
+                            {
+                                try
+                                {
+                                    await entry.ExtractToFileAsync(Path.Combine(_configFolder, "stats", entry.Name), true);
+                                }
+                                catch (Exception ex)
+                                {
+                                    _log.Write(ex);
+                                }
+                            }
+                        }
+
+                        //reload stats
+                        _dnsServer.StatsManager.ReloadStats();
+                    }
+                }
+                finally
+                {
+                    if (isConfigTransfer && restartWebService)
+                        RestartService(false, true);
+                }
+            }
+        }
+
+        private static async Task CreateBackupEntryFromSharedFileAsync(ZipArchive backupZip, string sourceFileName, string entryName)
+        {
+            await using (FileStream fS = new FileStream(sourceFileName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            {
+                ZipArchiveEntry entry = backupZip.CreateEntry(entryName);
+
+                DateTime lastWrite = File.GetLastWriteTime(sourceFileName);
+
+                // If file to be archived has an invalid last modified time, use the first datetime representable in the Zip timestamp format
+                // (midnight on January 1, 1980):
+                if (lastWrite.Year < 1980 || lastWrite.Year > 2107)
+                    lastWrite = new DateTime(1980, 1, 1, 0, 0, 0);
+
+                entry.LastWriteTime = lastWrite;
+
+                await using (Stream sE = entry.Open())
+                {
+                    await fS.CopyToAsync(sE);
+                }
+            }
         }
 
         #endregion
 
         #region private
 
-        #region web service
-
-        private async Task AcceptWebRequestAsync()
+        private void RestartService(bool restartDnsService, bool restartWebService)
         {
-            try
-            {
-                while (true)
-                {
-                    HttpListenerContext context = await _webService.GetContextAsync();
-
-                    if ((_webServiceTlsListeners != null) && (_webServiceTlsListeners.Count > 0) && _webServiceHttpToTlsRedirect)
-                    {
-                        IPEndPoint remoteEP = context.Request.RemoteEndPoint;
-
-                        if ((remoteEP != null) && !IPAddress.IsLoopback(remoteEP.Address))
-                        {
-                            string domain = _webServiceTlsCertificate.GetNameInfo(X509NameType.DnsName, false);
-                            string redirectUri = "https://" + domain + ":" + _webServiceTlsPort + context.Request.Url.PathAndQuery;
-
-                            context.Response.Redirect(redirectUri);
-                            context.Response.Close();
-
-                            continue;
-                        }
-                    }
-
-                    _ = ProcessRequestAsync(context.Request, context.Response);
-                }
-            }
-            catch (HttpListenerException ex)
-            {
-                if (ex.ErrorCode == 995)
-                    return; //web service stopping
-
-                _log.Write(ex);
-            }
-            catch (ObjectDisposedException)
-            {
-                //web service stopped
-            }
-            catch (Exception ex)
-            {
-                if ((_state == ServiceState.Stopping) || (_state == ServiceState.Stopped))
-                    return; //web service stopping
-
-                _log.Write(ex);
-            }
+            RestartService(restartDnsService, restartWebService, _webServiceLocalAddresses, _webServiceHttpPort, _webServiceTlsPort);
         }
 
-        private async Task AcceptTlsWebRequestAsync(Socket tlsListener)
+        private void RestartService(bool restartDnsService, bool restartWebService, IReadOnlyList<IPAddress> oldWebServiceLocalAddresses, int oldWebServiceHttpPort, int oldWebServiceTlsPort)
         {
-            try
+            ThreadPool.QueueUserWorkItem(async delegate (object state)
             {
-                while (true)
-                {
-                    Socket socket = await tlsListener.AcceptAsync();
-
-                    _ = TlsToHttpTunnelAsync(socket);
-                }
-            }
-            catch (SocketException ex)
-            {
-                if (ex.SocketErrorCode == SocketError.OperationAborted)
-                    return; //web service stopping
-
-                _log.Write(ex);
-            }
-            catch (ObjectDisposedException)
-            {
-                //web service stopped
-            }
-            catch (Exception ex)
-            {
-                if ((_state == ServiceState.Stopping) || (_state == ServiceState.Stopped))
-                    return; //web service stopping
-
-                _log.Write(ex);
-            }
-        }
-
-        private async Task TlsToHttpTunnelAsync(Socket socket)
-        {
-            Socket tunnel = null;
-
-            try
-            {
-                if (_webServiceLocalAddresses.Count < 1)
-                    return;
-
-                string remoteIP = (socket.RemoteEndPoint as IPEndPoint).Address.ToString();
-
-                SslStream sslStream = new SslStream(new NetworkStream(socket, true));
-
-                await sslStream.AuthenticateAsServerAsync(_webServiceTlsCertificate);
-
-                tunnel = new Socket(_webServiceHttpEP.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
-                tunnel.Connect(_webServiceHttpEP);
-
-                NetworkStream tunnelStream = new NetworkStream(tunnel, true);
-
-                //copy tunnel to ssl
-                _ = tunnelStream.CopyToAsync(sslStream).ContinueWith(delegate (Task prevTask) { sslStream.Dispose(); tunnelStream.Dispose(); });
-
-                //copy ssl to tunnel
-                try
-                {
-                    while (true)
-                    {
-                        HttpRequest httpRequest = await HttpRequest.ReadRequestAsync(sslStream);
-                        if (httpRequest == null)
-                            return; //connection closed gracefully by client
-
-                        //inject X-Real-IP & host header
-                        httpRequest.Headers.Add("X-Real-IP", remoteIP);
-                        httpRequest.Headers[HttpRequestHeader.Host] = "localhost:" + _webServiceHttpPort.ToString();
-
-                        //relay request
-                        await tunnelStream.WriteAsync(Encoding.ASCII.GetBytes(httpRequest.HttpMethod + " " + httpRequest.RequestPathAndQuery + " " + httpRequest.Protocol + "\r\n"));
-                        await tunnelStream.WriteAsync(httpRequest.Headers.ToByteArray());
-
-                        if (httpRequest.InputStream != null)
-                            await httpRequest.InputStream.CopyToAsync(tunnelStream);
-
-                        await tunnelStream.FlushAsync();
-                    }
-                }
-                finally
-                {
-                    sslStream.Dispose();
-                    tunnelStream.Dispose();
-                }
-            }
-            catch (IOException)
-            {
-                //ignore
-            }
-            catch (Exception ex)
-            {
-                _log.Write(ex);
-            }
-            finally
-            {
-                socket.Dispose();
-
-                if (tunnel != null)
-                    tunnel.Dispose();
-            }
-        }
-
-        private async Task ProcessRequestAsync(HttpListenerRequest request, HttpListenerResponse response)
-        {
-            response.AddHeader("Server", "");
-            response.AddHeader("X-Robots-Tag", "noindex, nofollow");
-
-            try
-            {
-                Uri url = request.Url;
-                string path = url.AbsolutePath;
-
-                if (!path.StartsWith("/") || path.Contains("/../") || path.Contains("/.../"))
-                {
-                    await SendErrorAsync(response, 404);
-                    return;
-                }
-
-                if (path.StartsWith("/api/"))
-                {
-                    using (MemoryStream mS = new MemoryStream())
-                    {
-                        try
-                        {
-                            JsonTextWriter jsonWriter = new JsonTextWriter(new StreamWriter(mS));
-                            jsonWriter.WriteStartObject();
-
-                            switch (path)
-                            {
-                                case "/api/login":
-                                    await LoginAsync(request, jsonWriter);
-                                    break;
-
-                                case "/api/logout":
-                                    Logout(request);
-                                    break;
-
-                                default:
-                                    if (!IsSessionValid(request))
-                                        throw new InvalidTokenWebServiceException("Invalid token or session expired.");
-
-                                    jsonWriter.WritePropertyName("response");
-                                    jsonWriter.WriteStartObject();
-
-                                    try
-                                    {
-                                        switch (path)
-                                        {
-                                            case "/api/changePassword":
-                                                ChangePassword(request);
-                                                break;
-
-                                            case "/api/checkForUpdate":
-                                                await CheckForUpdateAsync(request, jsonWriter);
-                                                break;
-
-                                            case "/api/getDnsSettings":
-                                                GetDnsSettings(jsonWriter);
-                                                break;
-
-                                            case "/api/setDnsSettings":
-                                                SetDnsSettings(request, jsonWriter);
-                                                break;
-
-                                            case "/api/forceUpdateBlockLists":
-                                                ForceUpdateBlockLists(request);
-                                                break;
-
-                                            case "/api/temporaryDisableBlocking":
-                                                TemporaryDisableBlocking(request, jsonWriter);
-                                                break;
-
-                                            case "/api/backupSettings":
-                                                await BackupSettingsAsync(request, response);
-                                                return;
-
-                                            case "/api/restoreSettings":
-                                                await RestoreSettingsAsync(request, jsonWriter);
-                                                break;
-
-                                            case "/api/getStats":
-                                                await _dashboardApi.GetStats(request, jsonWriter);
-                                                break;
-
-                                            case "/api/getTopStats":
-                                                await _dashboardApi.GetTopStats(request, jsonWriter);
-                                                break;
-
-                                            case "/api/flushDnsCache":
-                                                _otherZonesApi.FlushCache(request);
-                                                break;
-
-                                            case "/api/listCachedZones":
-                                                _otherZonesApi.ListCachedZones(request, jsonWriter);
-                                                break;
-
-                                            case "/api/deleteCachedZone":
-                                                _otherZonesApi.DeleteCachedZone(request);
-                                                break;
-
-                                            case "/api/listAllowedZones":
-                                                _otherZonesApi.ListAllowedZones(request, jsonWriter);
-                                                break;
-
-                                            case "/api/importAllowedZones":
-                                                await _otherZonesApi.ImportAllowedZonesAsync(request);
-                                                break;
-
-                                            case "/api/exportAllowedZones":
-                                                _otherZonesApi.ExportAllowedZones(response);
-                                                return;
-
-                                            case "/api/deleteAllowedZone":
-                                                _otherZonesApi.DeleteAllowedZone(request);
-                                                break;
-
-                                            case "/api/flushAllowedZone":
-                                                _otherZonesApi.FlushAllowedZone(request);
-                                                break;
-
-                                            case "/api/allowZone":
-                                                _otherZonesApi.AllowZone(request);
-                                                break;
-
-                                            case "/api/listBlockedZones":
-                                                _otherZonesApi.ListBlockedZones(request, jsonWriter);
-                                                break;
-
-                                            case "/api/importBlockedZones":
-                                                await _otherZonesApi.ImportBlockedZonesAsync(request);
-                                                break;
-
-                                            case "/api/exportBlockedZones":
-                                                _otherZonesApi.ExportBlockedZones(response);
-                                                return;
-
-                                            case "/api/deleteBlockedZone":
-                                                _otherZonesApi.DeleteBlockedZone(request);
-                                                break;
-
-                                            case "/api/flushBlockedZone":
-                                                _otherZonesApi.FlushBlockedZone(request);
-                                                break;
-
-                                            case "/api/blockZone":
-                                                _otherZonesApi.BlockZone(request);
-                                                break;
-
-                                            case "/api/zone/list":
-                                            case "/api/listZones":
-                                                _zonesApi.ListZones(jsonWriter);
-                                                break;
-
-                                            case "/api/zone/create":
-                                            case "/api/createZone":
-                                                await _zonesApi.CreateZoneAsync(request, jsonWriter);
-                                                break;
-
-                                            case "/api/zone/dnssec/sign":
-                                                _zonesApi.SignPrimaryZone(request);
-                                                break;
-
-                                            case "/api/zone/dnssec/unsign":
-                                                _zonesApi.UnsignPrimaryZone(request);
-                                                break;
-
-                                            case "/api/zone/dnssec/getProperties":
-                                                _zonesApi.GetPrimaryZoneDnssecProperties(request, jsonWriter);
-                                                break;
-
-                                            case "/api/zone/dnssec/convertToNSEC":
-                                                _zonesApi.ConvertPrimaryZoneToNSEC(request);
-                                                break;
-
-                                            case "/api/zone/dnssec/convertToNSEC3":
-                                                _zonesApi.ConvertPrimaryZoneToNSEC3(request);
-                                                break;
-
-                                            case "/api/zone/dnssec/updateNSEC3Params":
-                                                _zonesApi.UpdatePrimaryZoneNSEC3Parameters(request);
-                                                break;
-
-                                            case "/api/zone/dnssec/updateDnsKeyTtl":
-                                                _zonesApi.UpdatePrimaryZoneDnssecDnsKeyTtl(request);
-                                                break;
-
-                                            case "/api/zone/dnssec/generatePrivateKey":
-                                                _zonesApi.GenerateAndAddPrimaryZoneDnssecPrivateKey(request);
-                                                break;
-
-                                            case "/api/zone/dnssec/updatePrivateKey":
-                                                _zonesApi.UpdatePrimaryZoneDnssecPrivateKey(request);
-                                                break;
-
-                                            case "/api/zone/dnssec/deletePrivateKey":
-                                                _zonesApi.DeletePrimaryZoneDnssecPrivateKey(request);
-                                                break;
-
-                                            case "/api/zone/dnssec/publishAllPrivateKeys":
-                                                _zonesApi.PublishAllGeneratedPrimaryZoneDnssecPrivateKeys(request);
-                                                break;
-
-                                            case "/api/zone/dnssec/rolloverDnsKey":
-                                                _zonesApi.RolloverPrimaryZoneDnsKey(request);
-                                                break;
-
-                                            case "/api/zone/dnssec/retireDnsKey":
-                                                _zonesApi.RetirePrimaryZoneDnsKey(request);
-                                                break;
-
-                                            case "/api/zone/delete":
-                                            case "/api/deleteZone":
-                                                _zonesApi.DeleteZone(request);
-                                                break;
-
-                                            case "/api/zone/enable":
-                                            case "/api/enableZone":
-                                                _zonesApi.EnableZone(request);
-                                                break;
-
-                                            case "/api/zone/disable":
-                                            case "/api/disableZone":
-                                                _zonesApi.DisableZone(request);
-                                                break;
-
-                                            case "/api/zone/options/get":
-                                                _zonesApi.GetZoneOptions(request, jsonWriter);
-                                                break;
-
-                                            case "/api/zone/options/set":
-                                                _zonesApi.SetZoneOptions(request);
-                                                break;
-
-                                            case "/api/zone/resync":
-                                                _zonesApi.ResyncZone(request);
-                                                break;
-
-                                            case "/api/zone/addRecord":
-                                            case "/api/addRecord":
-                                                _zonesApi.AddRecord(request, jsonWriter);
-                                                break;
-
-                                            case "/api/zone/getRecords":
-                                            case "/api/getRecords":
-                                                _zonesApi.GetRecords(request, jsonWriter);
-                                                break;
-
-                                            case "/api/zone/deleteRecord":
-                                            case "/api/deleteRecord":
-                                                _zonesApi.DeleteRecord(request);
-                                                break;
-
-                                            case "/api/zone/updateRecord":
-                                            case "/api/updateRecord":
-                                                _zonesApi.UpdateRecord(request, jsonWriter);
-                                                break;
-
-                                            case "/api/apps/list":
-                                                await _appsApi.ListInstalledAppsAsync(jsonWriter);
-                                                break;
-
-                                            case "/api/apps/listStoreApps":
-                                                await _appsApi.ListStoreApps(jsonWriter);
-                                                break;
-
-                                            case "/api/apps/downloadAndInstall":
-                                                await _appsApi.DownloadAndInstallAppAsync(request);
-                                                break;
-
-                                            case "/api/apps/downloadAndUpdate":
-                                                await _appsApi.DownloadAndUpdateAppAsync(request);
-                                                break;
-
-                                            case "/api/apps/install":
-                                                await _appsApi.InstallAppAsync(request);
-                                                break;
-
-                                            case "/api/apps/update":
-                                                await _appsApi.UpdateAppAsync(request);
-                                                break;
-
-                                            case "/api/apps/uninstall":
-                                                _appsApi.UninstallApp(request);
-                                                break;
-
-                                            case "/api/apps/getConfig":
-                                                await _appsApi.GetAppConfigAsync(request, jsonWriter);
-                                                break;
-
-                                            case "/api/apps/setConfig":
-                                                await _appsApi.SetAppConfigAsync(request);
-                                                break;
-
-                                            case "/api/resolveQuery":
-                                                await ResolveQueryAsync(request, jsonWriter);
-                                                break;
-
-                                            case "/api/listLogs":
-                                                _logsApi.ListLogs(jsonWriter);
-                                                break;
-
-                                            case "/api/deleteLog":
-                                                _logsApi.DeleteLog(request);
-                                                break;
-
-                                            case "/api/deleteAllLogs":
-                                                _logsApi.DeleteAllLogs(request);
-                                                break;
-
-                                            case "/api/deleteAllStats":
-                                                _logsApi.DeleteAllStats(request);
-                                                break;
-
-                                            case "/api/queryLogs":
-                                                await _logsApi.QueryLogsAsync(request, jsonWriter);
-                                                break;
-
-                                            case "/api/listDhcpScopes":
-                                                _dhcpApi.ListDhcpScopes(jsonWriter);
-                                                break;
-
-                                            case "/api/listDhcpLeases":
-                                                _dhcpApi.ListDhcpLeases(jsonWriter);
-                                                break;
-
-                                            case "/api/getDhcpScope":
-                                                _dhcpApi.GetDhcpScope(request, jsonWriter);
-                                                break;
-
-                                            case "/api/setDhcpScope":
-                                                await _dhcpApi.SetDhcpScopeAsync(request);
-                                                break;
-
-                                            case "/api/enableDhcpScope":
-                                                await _dhcpApi.EnableDhcpScopeAsync(request);
-                                                break;
-
-                                            case "/api/disableDhcpScope":
-                                                _dhcpApi.DisableDhcpScope(request);
-                                                break;
-
-                                            case "/api/deleteDhcpScope":
-                                                _dhcpApi.DeleteDhcpScope(request);
-                                                break;
-
-                                            case "/api/removeDhcpLease":
-                                                _dhcpApi.RemoveDhcpLease(request);
-                                                break;
-
-                                            case "/api/convertToReservedLease":
-                                                _dhcpApi.ConvertToReservedLease(request);
-                                                break;
-
-                                            case "/api/convertToDynamicLease":
-                                                _dhcpApi.ConvertToDynamicLease(request);
-                                                break;
-
-                                            default:
-                                                await SendErrorAsync(response, 404);
-                                                return;
-                                        }
-                                    }
-                                    finally
-                                    {
-                                        jsonWriter.WriteEndObject();
-                                    }
-                                    break;
-                            }
-
-                            jsonWriter.WritePropertyName("status");
-                            jsonWriter.WriteValue("ok");
-
-                            jsonWriter.WriteEndObject();
-                            jsonWriter.Flush();
-                        }
-                        catch (InvalidTokenWebServiceException ex)
-                        {
-                            mS.SetLength(0);
-                            JsonTextWriter jsonWriter = new JsonTextWriter(new StreamWriter(mS));
-                            jsonWriter.WriteStartObject();
-
-                            jsonWriter.WritePropertyName("status");
-                            jsonWriter.WriteValue("invalid-token");
-
-                            jsonWriter.WritePropertyName("errorMessage");
-                            jsonWriter.WriteValue(ex.Message);
-
-                            jsonWriter.WriteEndObject();
-                            jsonWriter.Flush();
-                        }
-                        catch (Exception ex)
-                        {
-                            _log.Write(GetRequestRemoteEndPoint(request), ex);
-
-                            mS.SetLength(0);
-                            JsonTextWriter jsonWriter = new JsonTextWriter(new StreamWriter(mS));
-                            jsonWriter.WriteStartObject();
-
-                            jsonWriter.WritePropertyName("status");
-                            jsonWriter.WriteValue("error");
-
-                            jsonWriter.WritePropertyName("errorMessage");
-                            jsonWriter.WriteValue(ex.Message);
-
-                            jsonWriter.WritePropertyName("stackTrace");
-                            jsonWriter.WriteValue(ex.StackTrace);
-
-                            if (ex.InnerException != null)
-                            {
-                                jsonWriter.WritePropertyName("innerErrorMessage");
-                                jsonWriter.WriteValue(ex.InnerException.Message);
-                            }
-
-                            jsonWriter.WriteEndObject();
-                            jsonWriter.Flush();
-                        }
-
-                        response.ContentType = "application/json; charset=utf-8";
-                        response.ContentEncoding = Encoding.UTF8;
-                        response.ContentLength64 = mS.Length;
-
-                        mS.Position = 0;
-                        using (Stream stream = response.OutputStream)
-                        {
-                            await mS.CopyToAsync(stream);
-                        }
-                    }
-                }
-                else if (path.StartsWith("/log/"))
-                {
-                    if (!IsSessionValid(request))
-                    {
-                        await SendErrorAsync(response, 403, "Invalid token or session expired.");
-                        return;
-                    }
-
-                    string[] pathParts = path.Split('/');
-                    string logFileName = pathParts[2];
-
-                    int limit = 0;
-                    string strLimit = request.QueryString["limit"];
-                    if (!string.IsNullOrEmpty(strLimit))
-                        limit = int.Parse(strLimit);
-
-                    await _log.DownloadLogAsync(request, response, logFileName, limit * 1024 * 1024);
-                }
-                else
-                {
-                    if (path == "/")
-                    {
-                        path = "/index.html";
-                    }
-                    else if ((path == "/blocklist.txt") && !IPAddress.IsLoopback(GetRequestRemoteEndPoint(request).Address))
-                    {
-                        await SendErrorAsync(response, 403);
-                        return;
-                    }
-
-                    string wwwroot = Path.Combine(_appFolder, "www");
-                    path = Path.GetFullPath(wwwroot + path.Replace('/', Path.DirectorySeparatorChar));
-
-                    if (!path.StartsWith(wwwroot) || !File.Exists(path))
-                    {
-                        await SendErrorAsync(response, 404);
-                        return;
-                    }
-
-                    await SendFileAsync(request, response, path);
-                }
-            }
-            catch (Exception ex)
-            {
-                if ((_state == ServiceState.Stopping) || (_state == ServiceState.Stopped))
-                    return; //web service stopping
-
-                _log.Write(GetRequestRemoteEndPoint(request), ex);
-
-                await SendError(response, ex);
-            }
-        }
-
-        internal static IPEndPoint GetRequestRemoteEndPoint(HttpListenerRequest request)
-        {
-            try
-            {
-                if (request.RemoteEndPoint == null)
-                    return new IPEndPoint(IPAddress.Any, 0);
-
-                if (NetUtilities.IsPrivateIP(request.RemoteEndPoint.Address))
-                {
-                    string xRealIp = request.Headers["X-Real-IP"];
-                    if (IPAddress.TryParse(xRealIp, out IPAddress address))
-                    {
-                        //get the real IP address of the requesting client from X-Real-IP header set in nginx proxy_pass block
-                        return new IPEndPoint(address, 0);
-                    }
-                }
-
-                return request.RemoteEndPoint;
-            }
-            catch
-            {
-                return new IPEndPoint(IPAddress.Any, 0);
-            }
-        }
-
-        public static Stream GetOutputStream(HttpListenerRequest request, HttpListenerResponse response)
-        {
-            string strAcceptEncoding = request.Headers["Accept-Encoding"];
-            if (string.IsNullOrEmpty(strAcceptEncoding))
-            {
-                return response.OutputStream;
-            }
-            else
-            {
-                if (strAcceptEncoding.Contains("gzip"))
-                {
-                    response.AddHeader("Content-Encoding", "gzip");
-                    return new GZipStream(response.OutputStream, CompressionMode.Compress);
-                }
-                else if (strAcceptEncoding.Contains("deflate"))
-                {
-                    response.AddHeader("Content-Encoding", "deflate");
-                    return new DeflateStream(response.OutputStream, CompressionMode.Compress);
-                }
-                else
-                {
-                    return response.OutputStream;
-                }
-            }
-        }
-
-        private static Task SendError(HttpListenerResponse response, Exception ex)
-        {
-            return SendErrorAsync(response, 500, ex.ToString());
-        }
-
-        private static async Task SendErrorAsync(HttpListenerResponse response, int statusCode, string message = null)
-        {
-            try
-            {
-                string statusString = statusCode + " " + DnsServer.GetHttpStatusString((HttpStatusCode)statusCode);
-                byte[] buffer = Encoding.UTF8.GetBytes("<html><head><title>" + statusString + "</title></head><body><h1>" + statusString + "</h1>" + (message == null ? "" : "<p>" + message + "</p>") + "</body></html>");
-
-                response.StatusCode = statusCode;
-                response.ContentType = "text/html";
-                response.ContentLength64 = buffer.Length;
-
-                using (Stream stream = response.OutputStream)
-                {
-                    await stream.WriteAsync(buffer);
-                }
-            }
-            catch
-            { }
-        }
-
-        private static async Task SendFileAsync(HttpListenerRequest request, HttpListenerResponse response, string filePath)
-        {
-            using (FileStream fS = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-            {
-                response.ContentType = WebUtilities.GetContentType(filePath).MediaType;
-                response.AddHeader("Cache-Control", "private, max-age=300");
-
-                using (Stream stream = GetOutputStream(request, response))
+                if (restartWebService)
                 {
                     try
                     {
-                        await fS.CopyToAsync(stream);
+                        await Task.Delay(2000); //wait for this HTTP response to be delivered before stopping web server
+
+                        _log.Write("Attempting to restart web service.");
+
+                        try
+                        {
+                            await StopWebServiceAsync();
+                            await TryStartWebServiceAsync(oldWebServiceLocalAddresses, oldWebServiceHttpPort, oldWebServiceTlsPort);
+
+                            _log.Write("Web service was restarted successfully.");
+                        }
+                        catch (Exception ex)
+                        {
+                            _log.Write("Failed to restart web service.", ex);
+                        }
+
+                        //update cluster node URL to reflect latest TLS port
+                        if (_clusterManager.ClusterInitialized)
+                            _clusterManager.UpdateSelfNodeUrlAndCertificate();
                     }
-                    catch (HttpListenerException)
+                    catch (Exception ex)
                     {
-                        //ignore this error
+                        _log.Write(ex);
                     }
                 }
-            }
-        }
 
-        #endregion
+                if (restartDnsService)
+                {
+                    try
+                    {
+                        _log.Write("Attempting to restart DNS service.");
 
-        #region user session
+                        await _dnsServer.StopAsync();
+                        await _dnsServer.StartAsync();
 
-        private string CreateSession(string username)
-        {
-            string token = BinaryNumber.GenerateRandomNumber256().ToString();
-
-            if (!_sessions.TryAdd(token, new UserSession(username)))
-                throw new DnsWebServiceException("Error while creating session. Please try again.");
-
-            return token;
-        }
-
-        private UserSession GetSession(string token)
-        {
-            if (_sessions.TryGetValue(token, out UserSession session))
-                return session;
-
-            return null;
-        }
-
-        internal UserSession GetSession(HttpListenerRequest request)
-        {
-            string strToken = request.QueryString["token"];
-            if (string.IsNullOrEmpty(strToken))
-                throw new DnsWebServiceException("Parameter 'token' missing.");
-
-            return GetSession(strToken);
-        }
-
-        private UserSession DeleteSession(string token)
-        {
-            if (_sessions.TryRemove(token, out UserSession session))
-                return session;
-
-            return null;
-        }
-
-        private UserSession DeleteSession(HttpListenerRequest request)
-        {
-            string strToken = request.QueryString["token"];
-            if (string.IsNullOrEmpty(strToken))
-                throw new DnsWebServiceException("Parameter 'token' missing.");
-
-            return DeleteSession(strToken);
-        }
-
-        private void FailedLoginAttempt(IPAddress address)
-        {
-            _failedLoginAttempts.AddOrUpdate(address, 1, delegate (IPAddress key, int attempts)
-            {
-                return attempts + 1;
+                        _log.Write("DNS service was restarted successfully.");
+                    }
+                    catch (Exception ex)
+                    {
+                        _log.Write("Failed to restart DNS service.", ex);
+                    }
+                }
             });
         }
 
-        private bool LoginAttemptsExceedLimit(IPAddress address, int limit)
-        {
-            if (!_failedLoginAttempts.TryGetValue(address, out int attempts))
-                return false;
-
-            return attempts >= limit;
-        }
-
-        private void ResetFailedLoginAttempt(IPAddress address)
-        {
-            _failedLoginAttempts.TryRemove(address, out _);
-        }
-
-        private void BlockAddress(IPAddress address, int interval)
-        {
-            _blockedAddresses.TryAdd(address, DateTime.UtcNow.AddMilliseconds(interval));
-        }
-
-        private bool IsAddressBlocked(IPAddress address)
-        {
-            if (!_blockedAddresses.TryGetValue(address, out DateTime expiry))
-                return false;
-
-            if (expiry > DateTime.UtcNow)
-            {
-                return true;
-            }
-            else
-            {
-                UnblockAddress(address);
-                ResetFailedLoginAttempt(address);
-
-                return false;
-            }
-        }
-
-        private void UnblockAddress(IPAddress address)
-        {
-            _blockedAddresses.TryRemove(address, out _);
-        }
-
         #endregion
 
-        #region auth api
+        #region server version
 
-        private async Task LoginAsync(HttpListenerRequest request, JsonTextWriter jsonWriter)
+        private string GetServerVersion()
         {
-            string strUsername = request.QueryString["user"];
-            if (string.IsNullOrEmpty(strUsername))
-                throw new DnsWebServiceException("Parameter 'user' missing.");
-
-            string strPassword = request.QueryString["pass"];
-            if (string.IsNullOrEmpty(strPassword))
-                throw new DnsWebServiceException("Parameter 'pass' missing.");
-
-            IPEndPoint remoteEP = GetRequestRemoteEndPoint(request);
-
-            if (IsAddressBlocked(remoteEP.Address))
-                throw new DnsWebServiceException("Max limit of " + MAX_LOGIN_ATTEMPTS + " attempts exceeded. Access blocked for " + (BLOCK_ADDRESS_INTERVAL / 1000) + " seconds.");
-
-            strUsername = strUsername.Trim().ToLower();
-            string strPasswordHash = GetPasswordHash(strUsername, strPassword);
-
-            if (!_credentials.TryGetValue(strUsername, out string passwordHash) || (passwordHash != strPasswordHash))
-            {
-                if (strPassword != "admin") //exception for default password
-                {
-                    FailedLoginAttempt(remoteEP.Address);
-
-                    if (LoginAttemptsExceedLimit(remoteEP.Address, MAX_LOGIN_ATTEMPTS))
-                        BlockAddress(remoteEP.Address, BLOCK_ADDRESS_INTERVAL);
-
-                    await Task.Delay(1000);
-                }
-
-                throw new DnsWebServiceException("Invalid username or password for user: " + strUsername);
-            }
-
-            ResetFailedLoginAttempt(remoteEP.Address);
-
-            _log.Write(remoteEP, "[" + strUsername + "] User logged in.");
-
-            string token = CreateSession(strUsername);
-
-            jsonWriter.WritePropertyName("token");
-            jsonWriter.WriteValue(token);
+            return GetCleanVersion(_currentVersion);
         }
 
-        private bool IsSessionValid(HttpListenerRequest request)
-        {
-            UserSession session = GetSession(request);
-            if (session == null)
-                return false;
-
-            if (session.HasExpired())
-            {
-                DeleteSession(request);
-                return false;
-            }
-
-            session.UpdateLastSeen();
-            return true;
-        }
-
-        private void ChangePassword(HttpListenerRequest request)
-        {
-            string strToken = request.QueryString["token"];
-            if (string.IsNullOrEmpty(strToken))
-                throw new DnsWebServiceException("Parameter 'token' missing.");
-
-            string strPassword = request.QueryString["pass"];
-            if (string.IsNullOrEmpty(strPassword))
-                throw new DnsWebServiceException("Parameter 'pass' missing.");
-
-            UserSession session = GetSession(strToken);
-            if (session == null)
-                throw new DnsWebServiceException("User session does not exists.");
-
-            SetCredentials(session.Username, strPassword);
-            SaveConfigFile();
-
-            _log.Write(GetRequestRemoteEndPoint(request), "[" + session.Username + "] Password was changed for user.");
-        }
-
-        private void Logout(HttpListenerRequest request)
-        {
-            string strToken = request.QueryString["token"];
-            if (string.IsNullOrEmpty(strToken))
-                throw new DnsWebServiceException("Parameter 'token' missing.");
-
-            UserSession session = DeleteSession(strToken);
-
-            if (session != null)
-                _log.Write(GetRequestRemoteEndPoint(request), "[" + session.Username + "] User logged out.");
-        }
-
-        #endregion
-
-        #region update api
-
-        private async Task CheckForUpdateAsync(HttpListenerRequest request, JsonTextWriter jsonWriter)
-        {
-            if (_updateCheckUri is null)
-            {
-                jsonWriter.WritePropertyName("updateAvailable");
-                jsonWriter.WriteValue(false);
-                return;
-            }
-
-            try
-            {
-                SocketsHttpHandler handler = new SocketsHttpHandler();
-                handler.Proxy = _dnsServer.Proxy;
-
-                using (HttpClient http = new HttpClient(handler))
-                {
-                    string response = await http.GetStringAsync(_updateCheckUri);
-                    dynamic jsonResponse = JsonConvert.DeserializeObject(response);
-
-                    string updateVersion = jsonResponse.updateVersion.Value;
-                    string updateTitle = jsonResponse.updateTitle?.Value;
-                    string updateMessage = jsonResponse.updateMessage?.Value;
-                    string downloadLink = jsonResponse.downloadLink?.Value;
-                    string instructionsLink = jsonResponse.instructionsLink?.Value;
-                    string changeLogLink = jsonResponse.changeLogLink?.Value;
-
-                    bool updateAvailable = new Version(updateVersion) > _currentVersion;
-
-                    jsonWriter.WritePropertyName("updateAvailable");
-                    jsonWriter.WriteValue(updateAvailable);
-
-                    jsonWriter.WritePropertyName("updateVersion");
-                    jsonWriter.WriteValue(updateVersion);
-
-                    jsonWriter.WritePropertyName("currentVersion");
-                    jsonWriter.WriteValue(GetCleanVersion(_currentVersion));
-
-                    if (updateAvailable)
-                    {
-                        jsonWriter.WritePropertyName("updateTitle");
-                        jsonWriter.WriteValue(updateTitle);
-
-                        jsonWriter.WritePropertyName("updateMessage");
-                        jsonWriter.WriteValue(updateMessage);
-
-                        jsonWriter.WritePropertyName("downloadLink");
-                        jsonWriter.WriteValue(downloadLink);
-
-                        jsonWriter.WritePropertyName("instructionsLink");
-                        jsonWriter.WriteValue(instructionsLink);
-
-                        jsonWriter.WritePropertyName("changeLogLink");
-                        jsonWriter.WriteValue(changeLogLink);
-                    }
-
-                    string strLog = "Check for update was done {updateAvailable: " + updateAvailable + "; updateVersion: " + updateVersion + ";";
-
-                    if (!string.IsNullOrEmpty(updateTitle))
-                        strLog += " updateTitle: " + updateTitle + ";";
-
-                    if (!string.IsNullOrEmpty(updateMessage))
-                        strLog += " updateMessage: " + updateMessage + ";";
-
-                    if (!string.IsNullOrEmpty(downloadLink))
-                        strLog += " downloadLink: " + downloadLink + ";";
-
-                    if (!string.IsNullOrEmpty(instructionsLink))
-                        strLog += " instructionsLink: " + instructionsLink + ";";
-
-                    if (!string.IsNullOrEmpty(changeLogLink))
-                        strLog += " changeLogLink: " + changeLogLink + ";";
-
-                    strLog += "}";
-
-                    _log.Write(GetRequestRemoteEndPoint(request), strLog);
-                }
-            }
-            catch (Exception ex)
-            {
-                _log.Write(GetRequestRemoteEndPoint(request), "Check for update was done {updateAvailable: False;}\r\n" + ex.ToString());
-
-                jsonWriter.WritePropertyName("updateAvailable");
-                jsonWriter.WriteValue(false);
-            }
-        }
-
-        internal static string GetCleanVersion(Version version)
+        private static string GetCleanVersion(Version version)
         {
             string strVersion = version.Major + "." + version.Minor;
 
@@ -1220,2064 +1649,1004 @@ namespace DnsServerCore
 
         #endregion
 
-        #region settings api
+        #region web service
 
-        private void GetDnsSettings(JsonTextWriter jsonWriter)
+        private async Task TryStartWebServiceAsync(IReadOnlyList<IPAddress> oldWebServiceLocalAddresses, int oldWebServiceHttpPort, int oldWebServiceTlsPort)
         {
-            jsonWriter.WritePropertyName("version");
-            jsonWriter.WriteValue(GetCleanVersion(_currentVersion));
-
-            jsonWriter.WritePropertyName("dnsServerDomain");
-            jsonWriter.WriteValue(_dnsServer.ServerDomain);
-
-            jsonWriter.WritePropertyName("dnsServerLocalEndPoints");
-            jsonWriter.WriteStartArray();
-
-            foreach (IPEndPoint localEP in _dnsServer.LocalEndPoints)
-                jsonWriter.WriteValue(localEP.ToString());
-
-            jsonWriter.WriteEndArray();
-
-            jsonWriter.WritePropertyName("webServiceLocalAddresses");
-            jsonWriter.WriteStartArray();
-
-            foreach (IPAddress localAddress in _webServiceLocalAddresses)
+            try
             {
-                if (localAddress.AddressFamily == AddressFamily.InterNetworkV6)
-                    jsonWriter.WriteValue("[" + localAddress.ToString() + "]");
-                else
-                    jsonWriter.WriteValue(localAddress.ToString());
+                _webServiceLocalAddresses = WebUtilities.GetValidKestrelLocalAddresses(_webServiceLocalAddresses);
+
+                await StartWebServiceAsync(false);
+                return;
+            }
+            catch (Exception ex)
+            {
+                _log.Write("Web Service failed to start.", ex);
             }
 
-            jsonWriter.WriteEndArray();
+            _log.Write("Attempting to revert Web Service end point changes ...");
 
-            jsonWriter.WritePropertyName("webServiceHttpPort");
-            jsonWriter.WriteValue(_webServiceHttpPort);
-
-            jsonWriter.WritePropertyName("webServiceEnableTls");
-            jsonWriter.WriteValue(_webServiceEnableTls);
-
-            jsonWriter.WritePropertyName("webServiceHttpToTlsRedirect");
-            jsonWriter.WriteValue(_webServiceHttpToTlsRedirect);
-
-            jsonWriter.WritePropertyName("webServiceTlsPort");
-            jsonWriter.WriteValue(_webServiceTlsPort);
-
-            jsonWriter.WritePropertyName("webServiceUseSelfSignedTlsCertificate");
-            jsonWriter.WriteValue(_webServiceUseSelfSignedTlsCertificate);
-
-            jsonWriter.WritePropertyName("webServiceTlsCertificatePath");
-            jsonWriter.WriteValue(_webServiceTlsCertificatePath);
-
-            jsonWriter.WritePropertyName("webServiceTlsCertificatePassword");
-            jsonWriter.WriteValue("************");
-
-            jsonWriter.WritePropertyName("enableDnsOverHttp");
-            jsonWriter.WriteValue(_dnsServer.EnableDnsOverHttp);
-
-            jsonWriter.WritePropertyName("enableDnsOverTls");
-            jsonWriter.WriteValue(_dnsServer.EnableDnsOverTls);
-
-            jsonWriter.WritePropertyName("enableDnsOverHttps");
-            jsonWriter.WriteValue(_dnsServer.EnableDnsOverHttps);
-
-            jsonWriter.WritePropertyName("dnsTlsCertificatePath");
-            jsonWriter.WriteValue(_dnsTlsCertificatePath);
-
-            jsonWriter.WritePropertyName("dnsTlsCertificatePassword");
-            jsonWriter.WriteValue("************");
-
-            jsonWriter.WritePropertyName("tsigKeys");
+            try
             {
-                jsonWriter.WriteStartArray();
+                _webServiceLocalAddresses = WebUtilities.GetValidKestrelLocalAddresses(oldWebServiceLocalAddresses);
+                _webServiceHttpPort = oldWebServiceHttpPort;
+                _webServiceTlsPort = oldWebServiceTlsPort;
 
-                if (_dnsServer.TsigKeys is not null)
+                await StartWebServiceAsync(false);
+
+                lock (_saveLock)
                 {
-                    foreach (KeyValuePair<string, TsigKey> tsigKey in _dnsServer.TsigKeys)
+                    SaveConfigFileInternal(); //save reverted changes
+                }
+
+                return;
+            }
+            catch (Exception ex2)
+            {
+                _log.Write("Web Service failed to start.", ex2);
+            }
+
+            _log.Write("Attempting to start Web Service on ANY (0.0.0.0) fallback address...");
+
+            try
+            {
+                _webServiceLocalAddresses = [IPAddress.Any];
+
+                await StartWebServiceAsync(true);
+                return;
+            }
+            catch (Exception ex3)
+            {
+                _log.Write("Web Service failed to start.", ex3);
+            }
+
+            _log.Write("Attempting to start Web Service on loopback (127.0.0.1) fallback address...");
+
+            _webServiceLocalAddresses = [IPAddress.Loopback];
+
+            await StartWebServiceAsync(true);
+        }
+
+        private async Task StartWebServiceAsync(bool httpOnlyMode)
+        {
+            WebApplicationBuilder builder = WebApplication.CreateBuilder();
+
+            bool ssoEnabled = _authManager.SsoEnabled && (_authManager.SsoAuthority is not null) && (_authManager.SsoClientId is not null) && (_authManager.SsoClientSecret is not null);
+            if (ssoEnabled)
+            {
+                builder.Services.AddAuthentication(delegate (AuthenticationOptions options)
+                {
+                    options.DefaultScheme = BearerTokenDefaults.AuthenticationScheme;
+                    options.DefaultChallengeScheme = OpenIdConnectDefaults.AuthenticationScheme;
+                })
+                .AddBearerToken()
+                .AddOpenIdConnect(delegate (OpenIdConnectOptions options)
+                {
+                    options.Authority = _authManager.SsoAuthority.AbsoluteUri;
+                    options.ClientId = _authManager.SsoClientId;
+                    options.ClientSecret = _authManager.SsoClientSecret;
+                    options.RequireHttpsMetadata = false;
+                    options.ResponseType = OpenIdConnectResponseType.Code;
+                    options.ResponseMode = OpenIdConnectResponseMode.FormPost;
+
+                    _ssoHttpHandler?.Dispose();
+                    _ssoHttpClient?.Dispose();
+
+                    _ssoHttpHandler = new HttpClientNetworkHandler
+                    {
+                        Proxy = _dnsServer.Proxy,
+                        NetworkType = HttpClientNetworkHandler.GetNetworkType(_dnsServer.IPv6Mode),
+                        DnsClient = _dnsServer
+                    };
+
+                    _ssoHttpClient = new HttpClient(_ssoHttpHandler);
+
+                    options.BackchannelHttpHandler = _ssoHttpHandler;
+                    options.Backchannel = _ssoHttpClient;
+
+                    options.Scope.Clear();
+
+                    foreach (string scope in _authManager.SsoScopes)
+                        options.Scope.Add(scope);
+
+                    //setup user info endpoint json key map for supported claim types
+                    options.ClaimActions.MapUniqueJsonKey("sub", "sub");
+                    options.ClaimActions.MapUniqueJsonKey("email", "email");
+                    options.ClaimActions.MapUniqueJsonKey("preferred_username", "preferred_username");
+                    options.ClaimActions.MapUniqueJsonKey("upn", "upn");
+                    options.ClaimActions.MapUniqueJsonKey("nickname", "nickname");
+                    options.ClaimActions.MapUniqueJsonKey("name", "name");
+                    options.ClaimActions.MapUniqueJsonKey("given_name", "given_name");
+                    options.ClaimActions.MapJsonKey("groups", "groups");
+                    options.ClaimActions.MapJsonKey("roles", "roles");
+
+                    options.CallbackPath = new PathString("/sso/callback");
+
+                    if (_authManager.SsoMetadataAddress is not null)
+                        options.ConfigurationManager = new ConfigurationManager<OpenIdConnectConfiguration>(_authManager.SsoMetadataAddress.AbsoluteUri, new OpenIdConnectConfigurationRetriever(), new HttpDocumentRetriever(_ssoHttpClient) { RequireHttps = false });
+
+                    options.Events = new OpenIdConnectEvents
+                    {
+                        OnRedirectToIdentityProvider = async delegate (RedirectContext context)
+                        {
+                            OpenIdConnectConfiguration configuration = await context.Options.ConfigurationManager.GetConfigurationAsync(context.HttpContext.RequestAborted);
+
+                            context.Options.GetClaimsFromUserInfoEndpoint = !string.IsNullOrEmpty(configuration.UserInfoEndpoint);
+                        },
+                        OnTicketReceived = async delegate (TicketReceivedContext context)
+                        {
+                            context.HandleResponse();
+
+                            if ((context.Principal is null) || (context.Principal.Identity is null) || !context.Principal.Identity.IsAuthenticated)
+                                context.Response.Redirect("/#error=" + Uri.EscapeDataString("SSO authentication failed. Please try again."));
+                            else
+                                await _authApi.SsoLoginFinalizeAsync(context.HttpContext, context.Principal);
+                        },
+                        OnAuthenticationFailed = delegate (AuthenticationFailedContext context)
+                        {
+                            _log.Write(GetRemoteEndPoint(context.HttpContext), context.Exception);
+
+                            context.HandleResponse();
+                            context.Response.Redirect("/#error=" + Uri.EscapeDataString("SSO authentication failed. Please try again."));
+
+                            return Task.CompletedTask;
+                        },
+                        OnRemoteFailure = delegate (RemoteFailureContext context)
+                        {
+                            if (context.Failure is not null)
+                                _log.Write(GetRemoteEndPoint(context.HttpContext), context.Failure);
+
+                            context.HandleResponse();
+                            context.Response.Redirect("/#error=" + Uri.EscapeDataString("SSO remote failure. Please contact your administrator."));
+
+                            return Task.CompletedTask;
+                        }
+                    };
+                });
+
+                builder.Services.AddAuthorization();
+            }
+
+            builder.Environment.ContentRootFileProvider = new PhysicalFileProvider(_appFolder)
+            {
+                UseActivePolling = true,
+                UsePollingFileWatcher = true
+            };
+
+            string wwwFolderPath = Environment.GetEnvironmentVariable("DNS_SERVER_WEB_SERVICE_WWW_FOLDER_PATH");
+            if (string.IsNullOrEmpty(wwwFolderPath))
+            {
+                wwwFolderPath = Path.Combine(_appFolder, "www");
+            }
+            else if (!Directory.Exists(wwwFolderPath))
+            {
+                _log.Write("Web Service is falling back to the default web root folder since the folder configured by the DNS_SERVER_WEB_SERVICE_WWW_FOLDER_PATH environment variable does not exist: " + wwwFolderPath);
+                wwwFolderPath = Path.Combine(_appFolder, "www");
+            }
+
+            builder.Environment.WebRootFileProvider = new PhysicalFileProvider(wwwFolderPath)
+            {
+                UseActivePolling = true,
+                UsePollingFileWatcher = true
+            };
+
+            builder.Services.AddResponseCompression(delegate (ResponseCompressionOptions options)
+            {
+                options.EnableForHttps = true;
+            });
+
+            builder.WebHost.ConfigureKestrel(delegate (WebHostBuilderContext context, KestrelServerOptions serverOptions)
+            {
+                //http
+                foreach (IPAddress webServiceLocalAddress in _webServiceLocalAddresses)
+                    serverOptions.Listen(webServiceLocalAddress, _webServiceHttpPort);
+
+                //http unix socket
+                if (!httpOnlyMode && _webServiceEnableHttpUnixSocket && (_webServiceHttpUnixSocket is not null))
+                {
+                    try
+                    {
+                        if (File.Exists(_webServiceHttpUnixSocket))
+                            File.Delete(_webServiceHttpUnixSocket);
+                    }
+                    catch (Exception ex)
+                    {
+                        _log.Write(ex);
+                    }
+
+                    serverOptions.ListenUnixSocket(_webServiceHttpUnixSocket);
+                }
+
+                //https unix socket
+                if (!httpOnlyMode && _webServiceEnableTlsUnixSocket && (_webServiceTlsUnixSocket is not null) && (_webServiceSslServerAuthenticationOptions is not null))
+                {
+                    try
+                    {
+                        if (File.Exists(_webServiceTlsUnixSocket))
+                            File.Delete(_webServiceTlsUnixSocket);
+                    }
+                    catch (Exception ex)
+                    {
+                        _log.Write(ex);
+                    }
+
+                    serverOptions.ListenUnixSocket(_webServiceTlsUnixSocket, delegate (ListenOptions listenOptions)
+                    {
+                        if (IsHttp2Supported())
+                            listenOptions.Protocols = HttpProtocols.Http1AndHttp2;
+                        else
+                            listenOptions.Protocols = HttpProtocols.Http1;
+
+                        listenOptions.UseHttps(delegate (SslStream stream, SslClientHelloInfo clientHelloInfo, object state, CancellationToken cancellationToken)
+                        {
+                            return ValueTask.FromResult(_webServiceSslServerAuthenticationOptions);
+                        }, null);
+                    });
+                }
+
+                //https
+                if (!httpOnlyMode && _webServiceEnableTls && (_webServiceSslServerAuthenticationOptions is not null))
+                {
+                    foreach (IPAddress webServiceLocalAddress in _webServiceLocalAddresses)
+                    {
+                        serverOptions.Listen(webServiceLocalAddress, _webServiceTlsPort, delegate (ListenOptions listenOptions)
+                        {
+                            if (_webServiceEnableHttp3)
+                                listenOptions.Protocols = HttpProtocols.Http1AndHttp2AndHttp3;
+                            else if (IsHttp2Supported())
+                                listenOptions.Protocols = HttpProtocols.Http1AndHttp2;
+                            else
+                                listenOptions.Protocols = HttpProtocols.Http1;
+
+                            listenOptions.UseHttps(delegate (SslStream stream, SslClientHelloInfo clientHelloInfo, object state, CancellationToken cancellationToken)
+                            {
+                                return ValueTask.FromResult(_webServiceSslServerAuthenticationOptions);
+                            }, null);
+                        });
+                    }
+                }
+
+                serverOptions.AddServerHeader = false;
+                serverOptions.Limits.MaxRequestBodySize = int.MaxValue;
+            });
+
+            builder.Services.Configure(delegate (FormOptions options)
+            {
+                options.MultipartBodyLengthLimit = int.MaxValue;
+            });
+
+            builder.Logging.ClearProviders();
+
+            _webService = builder.Build();
+
+            if (ssoEnabled)
+            {
+                _webService.Use(delegate (HttpContext context, Func<Task> next)
+                {
+                    //to allow OIDC to generate correct redirect URI for the callback
+                    IPAddress remoteIP = context.Connection.RemoteIpAddress;
+                    if ((remoteIP is not null) && NetworkAccessControl.IsAddressAllowed(remoteIP, _webServiceReverseProxyAddresses))
+                    {
+                        string strScheme = context.Request.Headers["X-Forwarded-Proto"];
+                        if (!string.IsNullOrEmpty(strScheme))
+                            context.Request.Scheme = strScheme;
+
+                        string strHost = context.Request.Headers["X-Forwarded-Host"];
+                        if (!string.IsNullOrEmpty(strHost))
+                            context.Request.Host = new HostString(strHost);
+
+                        string strPathBase = context.Request.Headers["X-Forwarded-Prefix"];
+                        if (!string.IsNullOrEmpty(strPathBase))
+                            context.Request.PathBase = new PathString(strPathBase);
+                    }
+
+                    return next();
+                });
+
+                _webService.UseAuthentication();
+                _webService.UseAuthorization();
+            }
+
+            _webService.UseResponseCompression();
+
+            if (!httpOnlyMode && _webServiceHttpToTlsRedirect && _webServiceEnableTls && (_webServiceSslServerAuthenticationOptions is not null))
+                _webService.Use(WebServiceHttpsRedirectionMiddleware);
+
+            _webService.UseDefaultFiles();
+            _webService.UseStaticFiles(new StaticFileOptions()
+            {
+                OnPrepareResponse = delegate (StaticFileResponseContext ctx)
+                {
+                    ctx.Context.Response.Headers["X-Robots-Tag"] = "noindex, nofollow";
+                    ctx.Context.Response.Headers.CacheControl = "no-cache";
+                    ctx.Context.Response.Headers.XContentTypeOptions = "nosniff";
+                    ctx.Context.Response.Headers["Referrer-Policy"] = "same-origin";
+                    ctx.Context.Response.Headers.ContentSecurityPolicy =
+                        "default-src 'self'; " +
+                        "script-src 'self' 'unsafe-inline' 'unsafe-eval'; " +
+                        "style-src 'self' 'unsafe-inline'; " +
+                        "img-src 'self' data:; " +
+                        $"frame-ancestors {_webServiceCspFrameAncestorsHeader};";
+
+                    if (_webServiceCspFrameAncestorsHeader.Equals("'none'", StringComparison.OrdinalIgnoreCase))
+                        ctx.Context.Response.Headers.XFrameOptions = "DENY";
+                },
+                ServeUnknownFileTypes = true
+            });
+
+            ConfigureWebServiceRoutes();
+
+            try
+            {
+                await _webService.StartAsync();
+
+                foreach (IPAddress webServiceLocalAddress in _webServiceLocalAddresses)
+                {
+                    _log.Write(new IPEndPoint(webServiceLocalAddress, _webServiceHttpPort), "Http", "Web Service was bound successfully.");
+
+                    if (!httpOnlyMode && _webServiceEnableTls && (_webServiceSslServerAuthenticationOptions is not null))
+                        _log.Write(new IPEndPoint(webServiceLocalAddress, _webServiceTlsPort), "Https", "Web Service was bound successfully.");
+                }
+
+                if (!httpOnlyMode && _webServiceEnableHttpUnixSocket && (_webServiceHttpUnixSocket is not null))
+                    _log.Write(new UnixDomainSocketEndPoint(_webServiceHttpUnixSocket), "HttpUnix", "Web Service was bound successfully.");
+
+                if (!httpOnlyMode && _webServiceEnableTlsUnixSocket && (_webServiceTlsUnixSocket is not null) && (_webServiceSslServerAuthenticationOptions is not null))
+                    _log.Write(new UnixDomainSocketEndPoint(_webServiceTlsUnixSocket), "HttpsUnix", "Web Service was bound successfully.");
+            }
+            catch
+            {
+                await StopWebServiceAsync();
+
+                foreach (IPAddress webServiceLocalAddress in _webServiceLocalAddresses)
+                {
+                    _log.Write(new IPEndPoint(webServiceLocalAddress, _webServiceHttpPort), "Http", "Web Service failed to bind.");
+
+                    if (!httpOnlyMode && _webServiceEnableTls && (_webServiceSslServerAuthenticationOptions is not null))
+                        _log.Write(new IPEndPoint(webServiceLocalAddress, _webServiceTlsPort), "Https", "Web Service failed to bind.");
+                }
+
+                if (!httpOnlyMode && _webServiceEnableHttpUnixSocket && (_webServiceHttpUnixSocket is not null))
+                    _log.Write(new UnixDomainSocketEndPoint(_webServiceHttpUnixSocket), "HttpUnix", "Web Service failed to bind.");
+
+                if (!httpOnlyMode && _webServiceEnableTlsUnixSocket && (_webServiceTlsUnixSocket is not null) && (_webServiceSslServerAuthenticationOptions is not null))
+                    _log.Write(new UnixDomainSocketEndPoint(_webServiceTlsUnixSocket), "HttpsUnix", "Web Service failed to bind.");
+
+                throw;
+            }
+
+            _ssoEnabled = ssoEnabled;
+        }
+
+        private async Task StopWebServiceAsync()
+        {
+            if (_webService is not null)
+            {
+                await _webService.DisposeAsync();
+                _webService = null;
+            }
+
+            _ssoHttpHandler?.Dispose();
+            _ssoHttpClient?.Dispose();
+        }
+
+        private bool IsHttp2Supported()
+        {
+            if (_webServiceEnableHttp3)
+                return true;
+
+            switch (Environment.OSVersion.Platform)
+            {
+                case PlatformID.Win32NT:
+                    return Environment.OSVersion.Version.Major >= 10; //http/2 supported on Windows Server 2016/Windows 10 or later
+
+                case PlatformID.Unix:
+                    return true; //http/2 supported on Linux with OpenSSL 1.0.2 or later (for example, Ubuntu 16.04 or later)
+
+                default:
+                    return false;
+            }
+        }
+
+        private IPEndPoint GetRemoteEndPoint(HttpContext context)
+        {
+            try
+            {
+                IPAddress remoteIP = context.Connection.RemoteIpAddress; //will be null for unix socket
+                if ((remoteIP is not null) && remoteIP.IsIPv4MappedToIPv6)
+                    remoteIP = remoteIP.MapToIPv4();
+
+                if (!string.IsNullOrEmpty(_webServiceRealIpHeader) && ((remoteIP is null) || NetworkAccessControl.IsAddressAllowed(remoteIP, _webServiceReverseProxyAddresses)))
+                {
+                    //get the real IP address of the requesting client from X-Real-IP header set in nginx proxy_pass block
+                    string xRealIp = context.Request.Headers[_webServiceRealIpHeader];
+                    if (IPAddress.TryParse(xRealIp, out IPAddress address))
+                        return new IPEndPoint(address, 0);
+                }
+
+                if (remoteIP is not null)
+                    return new IPEndPoint(remoteIP, context.Connection.RemotePort);
+            }
+            catch
+            { }
+
+            return IPENDPOINT_ANY_0;
+        }
+
+        private void ConfigureWebServiceRoutes()
+        {
+            _webService.UseExceptionHandler(WebServiceExceptionHandler);
+
+            _webService.Use(WebServiceApiMiddleware);
+
+            _webService.UseRouting();
+
+            //status
+            _webService.MapGetAndPost("/api/status", _authApi.StatusAsync);
+
+            //sso
+            _webService.MapGetAndPost("/sso/login", _authApi.SsoLoginAsync);
+            _webService.MapGetAndPost("/api/sso/status", _authApi.StatusAsync); //depricated
+
+            //user auth
+            _webService.MapGetAndPost("/api/user/login", delegate (HttpContext context) { return _authApi.LoginAsync(context, UserSessionType.Standard); });
+            _webService.MapGetAndPost("/api/user/createToken", _authApi.CreateToken);
+            _webService.MapGetAndPost("/api/user/logout", _authApi.Logout);
+
+            //user
+            _webService.MapGetAndPost("/api/user/createSingleUseToken", _authApi.CreateSingleUseToken);
+            _webService.MapGetAndPost("/api/user/session/get", _authApi.GetCurrentSessionDetails);
+            _webService.MapGetAndPost("/api/user/session/delete", delegate (HttpContext context) { _authApi.DeleteSession(context, false); });
+            _webService.MapGetAndPost("/api/user/changePassword", _authApi.ChangePasswordAsync);
+            _webService.MapGetAndPost("/api/user/2fa/init", _authApi.Initialize2FA);
+            _webService.MapGetAndPost("/api/user/2fa/enable", _authApi.Enable2FA);
+            _webService.MapGetAndPost("/api/user/2fa/disable", _authApi.Disable2FA);
+            _webService.MapGetAndPost("/api/user/profile/get", _authApi.GetProfile);
+            _webService.MapGetAndPost("/api/user/profile/set", _authApi.SetProfile);
+            _webService.MapGetAndPost("/api/user/checkForUpdate", _api.CheckForUpdateAsync);
+
+            //dashboard
+            _webService.MapGetAndPost("/api/dashboard/metrics/json", _dashboardApi.GetMetricsJson);
+            _webService.MapGetAndPost("/api/dashboard/metrics/text", _dashboardApi.GetMetricsText);
+            _webService.MapGetAndPost("/api/dashboard/stats/get", _dashboardApi.GetStatsAsync);
+            _webService.MapGetAndPost("/api/dashboard/stats/getTop", _dashboardApi.GetTopStatsAsync);
+            _webService.MapGetAndPost("/api/dashboard/stats/deleteAll", _logsApi.DeleteAllStats);
+
+            //zones
+            _webService.MapGetAndPost("/api/zones/list", _zonesApi.ListZones);
+            _webService.MapGetAndPost("/api/zones/catalogs/list", _zonesApi.ListCatalogZones);
+            _webService.MapGetAndPost("/api/zones/create", _zonesApi.CreateZoneAsync);
+            _webService.MapGetAndPost("/api/zones/import", _zonesApi.ImportZoneAsync);
+            _webService.MapGetAndPost("/api/zones/export", _zonesApi.ExportZoneAsync);
+            _webService.MapGetAndPost("/api/zones/clone", _zonesApi.CloneZone);
+            _webService.MapGetAndPost("/api/zones/convert", _zonesApi.ConvertZone);
+            _webService.MapGetAndPost("/api/zones/enable", _zonesApi.EnableZone);
+            _webService.MapGetAndPost("/api/zones/disable", _zonesApi.DisableZone);
+            _webService.MapGetAndPost("/api/zones/delete", _zonesApi.DeleteZone);
+            _webService.MapGetAndPost("/api/zones/resync", _zonesApi.ResyncZone);
+            _webService.MapGetAndPost("/api/zones/options/get", _zonesApi.GetZoneOptions);
+            _webService.MapGetAndPost("/api/zones/options/set", _zonesApi.SetZoneOptions);
+            _webService.MapGetAndPost("/api/zones/permissions/get", delegate (HttpContext context) { _authApi.GetPermissionDetails(context, PermissionSection.Zones); });
+            _webService.MapGetAndPost("/api/zones/permissions/set", delegate (HttpContext context) { _authApi.SetPermissionsDetails(context, PermissionSection.Zones); });
+            _webService.MapGetAndPost("/api/zones/dnssec/sign", _zonesApi.SignPrimaryZone);
+            _webService.MapGetAndPost("/api/zones/dnssec/unsign", _zonesApi.UnsignPrimaryZone);
+            _webService.MapGetAndPost("/api/zones/dnssec/viewDS", _zonesApi.GetPrimaryZoneDsInfo);
+            _webService.MapGetAndPost("/api/zones/dnssec/properties/get", _zonesApi.GetPrimaryZoneDnssecProperties);
+            _webService.MapGetAndPost("/api/zones/dnssec/properties/convertToNSEC", _zonesApi.ConvertPrimaryZoneToNSEC);
+            _webService.MapGetAndPost("/api/zones/dnssec/properties/convertToNSEC3", _zonesApi.ConvertPrimaryZoneToNSEC3);
+            _webService.MapGetAndPost("/api/zones/dnssec/properties/updateNSEC3Params", _zonesApi.UpdatePrimaryZoneNSEC3Parameters);
+            _webService.MapGetAndPost("/api/zones/dnssec/properties/updateDnsKeyTtl", _zonesApi.UpdatePrimaryZoneDnssecDnsKeyTtl);
+            _webService.MapGetAndPost("/api/zones/dnssec/properties/generatePrivateKey", _zonesApi.AddPrimaryZoneDnssecPrivateKey);
+            _webService.MapGetAndPost("/api/zones/dnssec/properties/addPrivateKey", _zonesApi.AddPrimaryZoneDnssecPrivateKey);
+            _webService.MapGetAndPost("/api/zones/dnssec/properties/updatePrivateKey", _zonesApi.UpdatePrimaryZoneDnssecPrivateKey);
+            _webService.MapGetAndPost("/api/zones/dnssec/properties/deletePrivateKey", _zonesApi.DeletePrimaryZoneDnssecPrivateKey);
+            _webService.MapGetAndPost("/api/zones/dnssec/properties/publishAllPrivateKeys", _zonesApi.PublishAllGeneratedPrimaryZoneDnssecPrivateKeys);
+            _webService.MapGetAndPost("/api/zones/dnssec/properties/activateKskDnsKey", _zonesApi.ActivatePrimaryZoneKskDnsKey);
+            _webService.MapGetAndPost("/api/zones/dnssec/properties/rolloverDnsKey", _zonesApi.RolloverPrimaryZoneDnsKey);
+            _webService.MapGetAndPost("/api/zones/dnssec/properties/retireDnsKey", _zonesApi.RetirePrimaryZoneDnsKeyAsync);
+            _webService.MapGetAndPost("/api/zones/records/add", _zonesApi.AddRecord);
+            _webService.MapGetAndPost("/api/zones/records/get", _zonesApi.GetRecords);
+            _webService.MapGetAndPost("/api/zones/records/update", _zonesApi.UpdateRecord);
+            _webService.MapGetAndPost("/api/zones/records/delete", _zonesApi.DeleteRecord);
+
+            //cache
+            _webService.MapGetAndPost("/api/cache/list", _otherZonesApi.ListCachedZones);
+            _webService.MapGetAndPost("/api/cache/delete", _otherZonesApi.DeleteCachedZone);
+            _webService.MapGetAndPost("/api/cache/flush", _otherZonesApi.FlushCache);
+
+            //allowed
+            _webService.MapGetAndPost("/api/allowed/list", _otherZonesApi.ListAllowedZones);
+            _webService.MapGetAndPost("/api/allowed/add", _otherZonesApi.AllowZone);
+            _webService.MapGetAndPost("/api/allowed/delete", _otherZonesApi.DeleteAllowedZone);
+            _webService.MapGetAndPost("/api/allowed/flush", _otherZonesApi.FlushAllowedZone);
+            _webService.MapGetAndPost("/api/allowed/import", _otherZonesApi.ImportAllowedZones);
+            _webService.MapGetAndPost("/api/allowed/export", _otherZonesApi.ExportAllowedZonesAsync);
+
+            //blocked
+            _webService.MapGetAndPost("/api/blocked/list", _otherZonesApi.ListBlockedZones);
+            _webService.MapGetAndPost("/api/blocked/add", _otherZonesApi.BlockZone);
+            _webService.MapGetAndPost("/api/blocked/delete", _otherZonesApi.DeleteBlockedZone);
+            _webService.MapGetAndPost("/api/blocked/flush", _otherZonesApi.FlushBlockedZone);
+            _webService.MapGetAndPost("/api/blocked/import", _otherZonesApi.ImportBlockedZones);
+            _webService.MapGetAndPost("/api/blocked/export", _otherZonesApi.ExportBlockedZonesAsync);
+
+            //apps
+            _webService.MapGetAndPost("/api/apps/list", _appsApi.ListInstalledAppsAsync);
+            _webService.MapGetAndPost("/api/apps/listStoreApps", _appsApi.ListStoreApps);
+            _webService.MapGetAndPost("/api/apps/downloadAndInstall", _appsApi.DownloadAndInstallAppAsync);
+            _webService.MapGetAndPost("/api/apps/downloadAndUpdate", _appsApi.DownloadAndUpdateAppAsync);
+            _webService.MapPost("/api/apps/install", _appsApi.InstallAppAsync);
+            _webService.MapPost("/api/apps/update", _appsApi.UpdateAppAsync);
+            _webService.MapGetAndPost("/api/apps/uninstall", _appsApi.UninstallAppAsync);
+            _webService.MapGetAndPost("/api/apps/config/get", _appsApi.GetAppConfigAsync);
+            _webService.MapGetAndPost("/api/apps/config/set", _appsApi.SetAppConfigAsync);
+
+            //dns client
+            _webService.MapGetAndPost("/api/dnsClient/resolve", _api.ResolveQueryAsync);
+            _webService.MapGetAndPost("/api/dnsClient/healthCheck", _api.HealthCheckAsync);
+
+            //settings
+            _webService.MapGetAndPost("/api/settings/get", _settingsApi.GetDnsSettings);
+            _webService.MapGetAndPost("/api/settings/set", _settingsApi.SetDnsSettingsAsync);
+            _webService.MapGetAndPost("/api/settings/getTsigKeyNames", _settingsApi.GetTsigKeyNames);
+            _webService.MapGetAndPost("/api/settings/forceUpdateBlockLists", _settingsApi.ForceUpdateBlockLists);
+            _webService.MapGetAndPost("/api/settings/temporaryDisableBlocking", _settingsApi.TemporaryDisableBlocking);
+            _webService.MapGetAndPost("/api/settings/backup", _settingsApi.BackupSettingsAsync);
+            _webService.MapPost("/api/settings/restore", _settingsApi.RestoreSettingsAsync);
+
+            //dhcp
+            _webService.MapGetAndPost("/api/dhcp/leases/list", _dhcpApi.ListDhcpLeases);
+            _webService.MapGetAndPost("/api/dhcp/leases/remove", _dhcpApi.RemoveDhcpLease);
+            _webService.MapGetAndPost("/api/dhcp/leases/convertToReserved", _dhcpApi.ConvertToReservedLease);
+            _webService.MapGetAndPost("/api/dhcp/leases/convertToDynamic", _dhcpApi.ConvertToDynamicLease);
+            _webService.MapGetAndPost("/api/dhcp/scopes/list", _dhcpApi.ListDhcpScopes);
+            _webService.MapGetAndPost("/api/dhcp/scopes/get", _dhcpApi.GetDhcpScope);
+            _webService.MapGetAndPost("/api/dhcp/scopes/set", _dhcpApi.SetDhcpScopeAsync);
+            _webService.MapGetAndPost("/api/dhcp/scopes/addReservedLease", _dhcpApi.AddReservedLease);
+            _webService.MapGetAndPost("/api/dhcp/scopes/removeReservedLease", _dhcpApi.RemoveReservedLease);
+            _webService.MapGetAndPost("/api/dhcp/scopes/enable", _dhcpApi.EnableDhcpScopeAsync);
+            _webService.MapGetAndPost("/api/dhcp/scopes/disable", _dhcpApi.DisableDhcpScope);
+            _webService.MapGetAndPost("/api/dhcp/scopes/delete", _dhcpApi.DeleteDhcpScope);
+
+            //administration
+            _webService.MapGetAndPost("/api/admin/sessions/list", _authApi.ListSessions);
+            _webService.MapGetAndPost("/api/admin/sessions/createToken", _authApi.CreateApiToken);
+            _webService.MapGetAndPost("/api/admin/sessions/delete", delegate (HttpContext context) { _authApi.DeleteSession(context, true); });
+            _webService.MapGetAndPost("/api/admin/users/list", _authApi.ListUsers);
+            _webService.MapGetAndPost("/api/admin/users/create", _authApi.CreateUser);
+            _webService.MapGetAndPost("/api/admin/users/get", _authApi.GetUserDetails);
+            _webService.MapGetAndPost("/api/admin/users/set", _authApi.SetUserDetails);
+            _webService.MapGetAndPost("/api/admin/users/delete", _authApi.DeleteUser);
+            _webService.MapGetAndPost("/api/admin/groups/list", _authApi.ListGroups);
+            _webService.MapGetAndPost("/api/admin/groups/create", _authApi.CreateGroup);
+            _webService.MapGetAndPost("/api/admin/groups/get", _authApi.GetGroupDetails);
+            _webService.MapGetAndPost("/api/admin/groups/set", _authApi.SetGroupDetails);
+            _webService.MapGetAndPost("/api/admin/groups/delete", _authApi.DeleteGroup);
+            _webService.MapGetAndPost("/api/admin/permissions/list", _authApi.ListPermissions);
+            _webService.MapGetAndPost("/api/admin/permissions/get", delegate (HttpContext context) { _authApi.GetPermissionDetails(context, PermissionSection.Unknown); });
+            _webService.MapGetAndPost("/api/admin/permissions/set", delegate (HttpContext context) { _authApi.SetPermissionsDetails(context, PermissionSection.Unknown); });
+            _webService.MapGetAndPost("/api/admin/sso/get", _authApi.GetSsoConfig);
+            _webService.MapGetAndPost("/api/admin/sso/set", _authApi.SetSsoConfig);
+            _webService.MapGetAndPost("/api/admin/sso/users/create", _authApi.CreateSsoUser);
+            _webService.MapGetAndPost("/api/admin/sso/users/set", _authApi.SetSsoUser);
+            _webService.MapGetAndPost("/api/admin/ldap/get", _authApi.GetLdapConfig);
+            _webService.MapGetAndPost("/api/admin/ldap/set", _authApi.SetLdapConfig);
+            _webService.MapGetAndPost("/api/admin/ldap/test", _authApi.TestLdapConnectionAsync);
+            _webService.MapGetAndPost("/api/admin/cluster/state", _clusterApi.GetClusterState);
+            _webService.MapGetAndPost("/api/admin/cluster/init", _clusterApi.InitializeCluster);
+            _webService.MapGetAndPost("/api/admin/cluster/primary/delete", _clusterApi.DeleteCluster);
+            _webService.MapGetAndPost("/api/admin/cluster/primary/join", _clusterApi.JoinCluster);
+            _webService.MapGetAndPost("/api/admin/cluster/primary/removeSecondary", _clusterApi.RemoveSecondaryNodeAsync);
+            _webService.MapGetAndPost("/api/admin/cluster/primary/deleteSecondary", _clusterApi.DeleteSecondaryNode);
+            _webService.MapGetAndPost("/api/admin/cluster/primary/updateSecondary", _clusterApi.UpdateSecondaryNode);
+            _webService.MapGetAndPost("/api/admin/cluster/primary/transferConfig", _clusterApi.TransferConfigAsync);
+            _webService.MapGetAndPost("/api/admin/cluster/primary/setOptions", _clusterApi.SetClusterOptions);
+            _webService.MapGetAndPost("/api/admin/cluster/initJoin", _clusterApi.InitializeAndJoinClusterAsync);
+            _webService.MapGetAndPost("/api/admin/cluster/secondary/leave", _clusterApi.LeaveClusterAsync);
+            _webService.MapGetAndPost("/api/admin/cluster/secondary/notify", _clusterApi.ConfigUpdateNotificationAsync);
+            _webService.MapGetAndPost("/api/admin/cluster/secondary/resync", _clusterApi.ResyncCluster);
+            _webService.MapGetAndPost("/api/admin/cluster/secondary/updatePrimary", _clusterApi.UpdatePrimaryNodeAsync);
+            _webService.MapGetAndPost("/api/admin/cluster/secondary/promote", _clusterApi.PromoteToPrimaryNodeAsync);
+            _webService.MapGetAndPost("/api/admin/cluster/updateIpAddress", _clusterApi.UpdateSelfNodeIPAddress);
+
+            //logs
+            _webService.MapGetAndPost("/api/logs/list", _logsApi.ListLogs);
+            _webService.MapGetAndPost("/api/logs/download", _logsApi.DownloadLogAsync);
+            _webService.MapGetAndPost("/api/logs/delete", _logsApi.DeleteLog);
+            _webService.MapGetAndPost("/api/logs/deleteAll", _logsApi.DeleteAllLogs);
+            _webService.MapGetAndPost("/api/logs/query", _logsApi.QueryLogsAsync);
+            _webService.MapGetAndPost("/api/logs/export", _logsApi.ExportLogsAsync);
+
+            //fallback
+            _webService.MapFallback("/api/{*path}", delegate (HttpContext context)
+            {
+                //mark api fallback
+                context.Items["apiFallback"] = string.Empty;
+            });
+        }
+
+        private static ClusterNodeType GetClusterNodeTypeForPath(string path)
+        {
+            switch (path)
+            {
+                case "/api/user/createToken":
+                case "/api/user/changePassword":
+                case "/api/user/2fa/init":
+                case "/api/user/2fa/enable":
+                case "/api/user/2fa/disable":
+                case "/api/user/profile/set":
+
+                case "/api/allowed/add":
+                case "/api/allowed/delete":
+                case "/api/allowed/flush":
+                case "/api/allowed/import":
+
+                case "/api/blocked/add":
+                case "/api/blocked/delete":
+                case "/api/blocked/flush":
+                case "/api/blocked/import":
+
+                case "/api/apps/downloadAndInstall":
+                case "/api/apps/downloadAndUpdate":
+                case "/api/apps/install":
+                case "/api/apps/update":
+                case "/api/apps/uninstall":
+                case "/api/apps/config/set":
+
+                case "/api/admin/sessions/createToken":
+                case "/api/admin/users/create":
+                case "/api/admin/users/set":
+                case "/api/admin/users/delete":
+                case "/api/admin/groups/create":
+                case "/api/admin/groups/set":
+                case "/api/admin/groups/delete":
+                case "/api/admin/sso/set":
+                case "/api/admin/sso/users/create":
+                case "/api/admin/sso/users/set":
+                case "/api/admin/ldap/set":
+                    return ClusterNodeType.Primary; //this api can be called only on primary node
+
+                case "/sso/login":
+                case "/sso/callback":
+                case "/api/status":
+                case "/api/sso/status":
+
+                case "/api/user/login":
+                case "/api/user/logout":
+                case "/api/user/session/get":
+                case "/api/user/session/delete":
+                    return ClusterNodeType.Secondary; //this api must be called on current node
+
+                default:
+                    return ClusterNodeType.Unknown; //this api can be called on any specified node
+            }
+        }
+
+        private Task WebServiceHttpsRedirectionMiddleware(HttpContext context, RequestDelegate next)
+        {
+            if (context.Request.IsHttps || (context.Connection.RemoteIpAddress is null)) //no redirect for unix socket connection too
+                return next(context);
+
+            context.Response.Redirect("https://" + (context.Request.Host.HasValue ? context.Request.Host.Host : _dnsServer.ServerDomain) + (_webServiceTlsPort == 443 ? "" : ":" + _webServiceTlsPort) + context.Request.Path + (context.Request.QueryString.HasValue ? context.Request.QueryString.Value : ""), false, true);
+            return Task.CompletedTask;
+        }
+
+        private async Task WebServiceApiMiddleware(HttpContext context, RequestDelegate next)
+        {
+            HttpRequest request = context.Request;
+
+            if (_clusterManager.ClusterInitialized)
+            {
+                ClusterNodeType pathNodeType = GetClusterNodeTypeForPath(request.Path);
+                switch (pathNodeType)
+                {
+                    case ClusterNodeType.Primary:
+                        //this api can be called only on primary node
+                        ClusterNode selfNode = _clusterManager.GetSelfNode();
+                        if (selfNode.Type == ClusterNodeType.Secondary)
+                        {
+                            //validate user session before proxying request
+                            if (!TryValidateSession(context, out UserSession session))
+                                throw new InvalidTokenWebServiceException("Invalid token or session expired.");
+
+                            //proxy to primary node
+                            ClusterNode primaryNode = _clusterManager.GetPrimaryNode();
+                            await primaryNode.ProxyRequest(context, session.User.Username);
+                            return;
+                        }
+
+                        break;
+
+                    case ClusterNodeType.Secondary:
+                        //this api must be called on current node
+                        break;
+
+                    default:
+                        //this api can be called on any specified node
+                        string nodeName = request.GetQueryOrForm("node", null);
+                        if (!string.IsNullOrEmpty(nodeName) && (nodeName != "cluster"))
+                        {
+                            if (!_clusterManager.TryGetClusterNode(nodeName, out ClusterNode node))
+                                throw new DnsWebServiceException("No such node exists in the Cluster by name: " + nodeName);
+
+                            if (node.State != ClusterNodeState.Self)
+                            {
+                                //validate user session before proxying request
+                                if (!TryValidateSession(context, out UserSession session))
+                                    throw new InvalidTokenWebServiceException("Invalid token or session expired.");
+
+                                //proxy request to the specified cluster node
+                                await node.ProxyRequest(context, session.User.Username);
+                                return;
+                            }
+                        }
+
+                        break;
+                }
+            }
+
+            bool needsJsonResponseObject;
+
+            switch (request.Path)
+            {
+                case "/api/status":
+                case "/api/sso/status":
+                case "/api/user/login":
+                case "/api/user/createToken":
+                case "/api/user/logout":
+                    needsJsonResponseObject = false;
+                    break;
+
+                case "/api/user/session/get":
+                    {
+                        if (!TryValidateSession(context, out UserSession _))
+                            throw new InvalidTokenWebServiceException("Invalid token or session expired.");
+
+                        needsJsonResponseObject = false;
+                    }
+                    break;
+
+                case "/api/dashboard/metrics/text":
+                case "/api/zones/export":
+                case "/api/allowed/export":
+                case "/api/blocked/export":
+                case "/api/settings/backup":
+                case "/api/logs/download":
+                case "/api/logs/export":
+                case "/api/admin/cluster/primary/transferConfig":
+                    {
+                        if (!TryValidateSession(context, out UserSession _))
+                            throw new InvalidTokenWebServiceException("Invalid token or session expired.");
+
+                        await next(context);
+                    }
+                    return;
+
+                case "/api/dnsClient/healthCheck":
+                    {
+                        if (!TryValidateSession(context, out UserSession _))
+                        {
+                            IPAddress remoteAddress = GetRemoteEndPoint(context).Address;
+
+                            if (!remoteAddress.Equals(IPAddress.Loopback) && !remoteAddress.Equals(IPAddress.IPv6Loopback))
+                                throw new InvalidTokenWebServiceException("Invalid token or session expired.");
+
+                            //allow unauthenticated call from localhost
+                        }
+
+                        needsJsonResponseObject = false;
+                    }
+                    break;
+
+                default:
+                    if (request.Path.Value.StartsWith("/api/", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!TryValidateSession(context, out UserSession _))
+                            throw new InvalidTokenWebServiceException("Invalid token or session expired.");
+
+                        needsJsonResponseObject = true;
+                    }
+                    else if (request.Path.Value.StartsWith("/sso/", StringComparison.OrdinalIgnoreCase))
+                    {
+                        await next(context);
+                        return;
+                    }
+                    else
+                    {
+                        HttpResponse response = context.Response;
+                        response.StatusCode = StatusCodes.Status404NotFound;
+                        response.ContentLength = 0;
+                        response.Headers.CacheControl = "no-cache, no-store, must-revalidate";
+                        response.Headers.Pragma = "no-cache";
+                        response.Headers.Expires = "0";
+                        return;
+                    }
+
+                    break;
+            }
+
+            using (MemoryStream mS = new MemoryStream(4096))
+            {
+                Utf8JsonWriter jsonWriter = new Utf8JsonWriter(mS);
+                context.Items["jsonWriter"] = jsonWriter;
+
+                jsonWriter.WriteStartObject();
+
+                if (needsJsonResponseObject)
+                {
+                    jsonWriter.WritePropertyName("response");
+                    jsonWriter.WriteStartObject();
+
+                    await next(context);
+
+                    jsonWriter.WriteEndObject();
+                }
+                else
+                {
+                    await next(context);
+                }
+
+                jsonWriter.WriteString("server", _dnsServer.ServerDomain);
+                jsonWriter.WriteString("status", "ok");
+
+                jsonWriter.WriteEndObject();
+                jsonWriter.Flush();
+
+                mS.Position = 0;
+
+                HttpResponse response = context.Response;
+
+                response.Headers.CacheControl = "no-cache, no-store, must-revalidate";
+                response.Headers.Pragma = "no-cache";
+                response.Headers.Expires = "0";
+
+                object apiFallback = context.Items["apiFallback"]; //check api fallback mark
+                if (apiFallback is null)
+                {
+                    response.StatusCode = StatusCodes.Status200OK;
+                    response.ContentType = "application/json; charset=utf-8";
+                    response.ContentLength = mS.Length;
+
+                    await mS.CopyToAsync(response.Body);
+                }
+                else
+                {
+                    response.StatusCode = StatusCodes.Status404NotFound;
+                    response.ContentLength = 0;
+                }
+            }
+        }
+
+        private void WebServiceExceptionHandler(IApplicationBuilder exceptionHandlerApp)
+        {
+            exceptionHandlerApp.Run(async delegate (HttpContext context)
+            {
+                IExceptionHandlerPathFeature exceptionHandlerPathFeature = context.Features.Get<IExceptionHandlerPathFeature>();
+                if (exceptionHandlerPathFeature.Path.StartsWith("/api/", StringComparison.Ordinal))
+                {
+                    Exception ex = exceptionHandlerPathFeature.Error;
+
+                    HttpResponse response = context.Response;
+
+                    response.StatusCode = StatusCodes.Status200OK;
+                    response.Headers.CacheControl = "no-cache, no-store, must-revalidate";
+                    response.Headers.Pragma = "no-cache";
+                    response.Headers.Expires = "0";
+                    response.ContentType = "application/json; charset=utf-8";
+
+                    await using (Utf8JsonWriter jsonWriter = new Utf8JsonWriter(response.Body))
                     {
                         jsonWriter.WriteStartObject();
 
-                        jsonWriter.WritePropertyName("keyName");
-                        jsonWriter.WriteValue(tsigKey.Key);
+                        jsonWriter.WriteString("server", _dnsServer.ServerDomain);
 
-                        jsonWriter.WritePropertyName("sharedSecret");
-                        jsonWriter.WriteValue(tsigKey.Value.SharedSecret);
+                        if (ex is TwoFactorAuthRequiredWebServiceException)
+                        {
+                            jsonWriter.WriteString("status", "2fa-required");
+                            jsonWriter.WriteString("errorMessage", ex.Message);
+                        }
+                        else if (ex is InvalidTokenWebServiceException)
+                        {
+                            jsonWriter.WriteString("status", "invalid-token");
+                            jsonWriter.WriteString("errorMessage", ex.Message);
+                        }
+                        else
+                        {
+                            _log.Write(GetRemoteEndPoint(context), ex);
 
-                        jsonWriter.WritePropertyName("algorithmName");
-                        jsonWriter.WriteValue(tsigKey.Value.AlgorithmName);
+                            jsonWriter.WriteString("status", "error");
+                            jsonWriter.WriteString("errorMessage", ex.Message);
+
+                            if (ex.InnerException is not null)
+                                jsonWriter.WriteString("innerErrorMessage", ex.InnerException.Message);
+                        }
 
                         jsonWriter.WriteEndObject();
                     }
                 }
-
-                jsonWriter.WriteEndArray();
-            }
-
-            jsonWriter.WritePropertyName("defaultRecordTtl");
-            jsonWriter.WriteValue(_zonesApi.DefaultRecordTtl);
-
-            jsonWriter.WritePropertyName("preferIPv6");
-            jsonWriter.WriteValue(_dnsServer.PreferIPv6);
-
-            jsonWriter.WritePropertyName("udpPayloadSize");
-            jsonWriter.WriteValue(_dnsServer.UdpPayloadSize);
-
-            jsonWriter.WritePropertyName("dnssecValidation");
-            jsonWriter.WriteValue(_dnsServer.DnssecValidation);
-
-            jsonWriter.WritePropertyName("resolverRetries");
-            jsonWriter.WriteValue(_dnsServer.ResolverRetries);
-
-            jsonWriter.WritePropertyName("resolverTimeout");
-            jsonWriter.WriteValue(_dnsServer.ResolverTimeout);
-
-            jsonWriter.WritePropertyName("resolverMaxStackCount");
-            jsonWriter.WriteValue(_dnsServer.ResolverMaxStackCount);
-
-            jsonWriter.WritePropertyName("forwarderRetries");
-            jsonWriter.WriteValue(_dnsServer.ForwarderRetries);
-
-            jsonWriter.WritePropertyName("forwarderTimeout");
-            jsonWriter.WriteValue(_dnsServer.ForwarderTimeout);
-
-            jsonWriter.WritePropertyName("forwarderConcurrency");
-            jsonWriter.WriteValue(_dnsServer.ForwarderConcurrency);
-
-            jsonWriter.WritePropertyName("clientTimeout");
-            jsonWriter.WriteValue(_dnsServer.ClientTimeout);
-
-            jsonWriter.WritePropertyName("tcpSendTimeout");
-            jsonWriter.WriteValue(_dnsServer.TcpSendTimeout);
-
-            jsonWriter.WritePropertyName("tcpReceiveTimeout");
-            jsonWriter.WriteValue(_dnsServer.TcpReceiveTimeout);
-
-            jsonWriter.WritePropertyName("enableLogging");
-            jsonWriter.WriteValue(_log.EnableLogging);
-
-            jsonWriter.WritePropertyName("logQueries");
-            jsonWriter.WriteValue(_dnsServer.QueryLogManager != null);
-
-            jsonWriter.WritePropertyName("useLocalTime");
-            jsonWriter.WriteValue(_log.UseLocalTime);
-
-            jsonWriter.WritePropertyName("logFolder");
-            jsonWriter.WriteValue(_log.LogFolder);
-
-            jsonWriter.WritePropertyName("maxLogFileDays");
-            jsonWriter.WriteValue(_log.MaxLogFileDays);
-
-            jsonWriter.WritePropertyName("maxStatFileDays");
-            jsonWriter.WriteValue(_dnsServer.StatsManager.MaxStatFileDays);
-
-            jsonWriter.WritePropertyName("recursion");
-            jsonWriter.WriteValue(_dnsServer.Recursion.ToString());
-
-            jsonWriter.WritePropertyName("recursionDeniedNetworks");
-            {
-                jsonWriter.WriteStartArray();
-
-                if (_dnsServer.RecursionDeniedNetworks is not null)
-                {
-                    foreach (NetworkAddress networkAddress in _dnsServer.RecursionDeniedNetworks)
-                        jsonWriter.WriteValue(networkAddress.ToString());
-                }
-
-                jsonWriter.WriteEndArray();
-            }
-
-            jsonWriter.WritePropertyName("recursionAllowedNetworks");
-            {
-                jsonWriter.WriteStartArray();
-
-                if (_dnsServer.RecursionAllowedNetworks is not null)
-                {
-                    foreach (NetworkAddress networkAddress in _dnsServer.RecursionAllowedNetworks)
-                        jsonWriter.WriteValue(networkAddress.ToString());
-                }
-
-                jsonWriter.WriteEndArray();
-            }
-
-            jsonWriter.WritePropertyName("randomizeName");
-            jsonWriter.WriteValue(_dnsServer.RandomizeName);
-
-            jsonWriter.WritePropertyName("qnameMinimization");
-            jsonWriter.WriteValue(_dnsServer.QnameMinimization);
-
-            jsonWriter.WritePropertyName("nsRevalidation");
-            jsonWriter.WriteValue(_dnsServer.NsRevalidation);
-
-            jsonWriter.WritePropertyName("qpmLimitRequests");
-            jsonWriter.WriteValue(_dnsServer.QpmLimitRequests);
-
-            jsonWriter.WritePropertyName("qpmLimitErrors");
-            jsonWriter.WriteValue(_dnsServer.QpmLimitErrors);
-
-            jsonWriter.WritePropertyName("qpmLimitSampleMinutes");
-            jsonWriter.WriteValue(_dnsServer.QpmLimitSampleMinutes);
-
-            jsonWriter.WritePropertyName("qpmLimitIPv4PrefixLength");
-            jsonWriter.WriteValue(_dnsServer.QpmLimitIPv4PrefixLength);
-
-            jsonWriter.WritePropertyName("qpmLimitIPv6PrefixLength");
-            jsonWriter.WriteValue(_dnsServer.QpmLimitIPv6PrefixLength);
-
-            jsonWriter.WritePropertyName("serveStale");
-            jsonWriter.WriteValue(_dnsServer.ServeStale);
-
-            jsonWriter.WritePropertyName("serveStaleTtl");
-            jsonWriter.WriteValue(_dnsServer.CacheZoneManager.ServeStaleTtl);
-
-            jsonWriter.WritePropertyName("cacheMaximumEntries");
-            jsonWriter.WriteValue(_dnsServer.CacheZoneManager.MaximumEntries);
-
-            jsonWriter.WritePropertyName("cacheMinimumRecordTtl");
-            jsonWriter.WriteValue(_dnsServer.CacheZoneManager.MinimumRecordTtl);
-
-            jsonWriter.WritePropertyName("cacheMaximumRecordTtl");
-            jsonWriter.WriteValue(_dnsServer.CacheZoneManager.MaximumRecordTtl);
-
-            jsonWriter.WritePropertyName("cacheNegativeRecordTtl");
-            jsonWriter.WriteValue(_dnsServer.CacheZoneManager.NegativeRecordTtl);
-
-            jsonWriter.WritePropertyName("cacheFailureRecordTtl");
-            jsonWriter.WriteValue(_dnsServer.CacheZoneManager.FailureRecordTtl);
-
-            jsonWriter.WritePropertyName("cachePrefetchEligibility");
-            jsonWriter.WriteValue(_dnsServer.CachePrefetchEligibility);
-
-            jsonWriter.WritePropertyName("cachePrefetchTrigger");
-            jsonWriter.WriteValue(_dnsServer.CachePrefetchTrigger);
-
-            jsonWriter.WritePropertyName("cachePrefetchSampleIntervalInMinutes");
-            jsonWriter.WriteValue(_dnsServer.CachePrefetchSampleIntervalInMinutes);
-
-            jsonWriter.WritePropertyName("cachePrefetchSampleEligibilityHitsPerHour");
-            jsonWriter.WriteValue(_dnsServer.CachePrefetchSampleEligibilityHitsPerHour);
-
-            jsonWriter.WritePropertyName("proxy");
-            if (_dnsServer.Proxy == null)
-            {
-                jsonWriter.WriteNull();
-            }
-            else
-            {
-                jsonWriter.WriteStartObject();
-
-                NetProxy proxy = _dnsServer.Proxy;
-
-                jsonWriter.WritePropertyName("type");
-                jsonWriter.WriteValue(proxy.Type.ToString());
-
-                jsonWriter.WritePropertyName("address");
-                jsonWriter.WriteValue(proxy.Address);
-
-                jsonWriter.WritePropertyName("port");
-                jsonWriter.WriteValue(proxy.Port);
-
-                NetworkCredential credential = proxy.Credential;
-
-                if (credential != null)
-                {
-                    jsonWriter.WritePropertyName("username");
-                    jsonWriter.WriteValue(credential.UserName);
-
-                    jsonWriter.WritePropertyName("password");
-                    jsonWriter.WriteValue(credential.Password);
-                }
-
-                jsonWriter.WritePropertyName("bypass");
-                jsonWriter.WriteStartArray();
-
-                foreach (NetProxyBypassItem item in proxy.BypassList)
-                    jsonWriter.WriteValue(item.Value);
-
-                jsonWriter.WriteEndArray();
-
-                jsonWriter.WriteEndObject();
-            }
-
-            jsonWriter.WritePropertyName("forwarders");
-
-            DnsTransportProtocol forwarderProtocol = DnsTransportProtocol.Udp;
-
-            if (_dnsServer.Forwarders == null)
-            {
-                jsonWriter.WriteNull();
-            }
-            else
-            {
-                forwarderProtocol = _dnsServer.Forwarders[0].Protocol;
-
-                jsonWriter.WriteStartArray();
-
-                foreach (NameServerAddress forwarder in _dnsServer.Forwarders)
-                    jsonWriter.WriteValue(forwarder.OriginalAddress);
-
-                jsonWriter.WriteEndArray();
-            }
-
-            jsonWriter.WritePropertyName("forwarderProtocol");
-            jsonWriter.WriteValue(forwarderProtocol.ToString());
-
-            jsonWriter.WritePropertyName("enableBlocking");
-            jsonWriter.WriteValue(_dnsServer.EnableBlocking);
-
-            jsonWriter.WritePropertyName("allowTxtBlockingReport");
-            jsonWriter.WriteValue(_dnsServer.AllowTxtBlockingReport);
-
-            if (!_dnsServer.EnableBlocking && (DateTime.UtcNow < _temporaryDisableBlockingTill))
-            {
-                jsonWriter.WritePropertyName("temporaryDisableBlockingTill");
-                jsonWriter.WriteValue(_temporaryDisableBlockingTill);
-            }
-
-            jsonWriter.WritePropertyName("blockingType");
-            jsonWriter.WriteValue(_dnsServer.BlockingType.ToString());
-
-            jsonWriter.WritePropertyName("customBlockingAddresses");
-            jsonWriter.WriteStartArray();
-
-            foreach (DnsARecordData record in _dnsServer.CustomBlockingARecords)
-                jsonWriter.WriteValue(record.Address.ToString());
-
-            foreach (DnsAAAARecordData record in _dnsServer.CustomBlockingAAAARecords)
-                jsonWriter.WriteValue(record.Address.ToString());
-
-            jsonWriter.WriteEndArray();
-
-            jsonWriter.WritePropertyName("blockListUrls");
-
-            if ((_dnsServer.BlockListZoneManager.AllowListUrls.Count == 0) && (_dnsServer.BlockListZoneManager.BlockListUrls.Count == 0))
-            {
-                jsonWriter.WriteNull();
-            }
-            else
-            {
-                jsonWriter.WriteStartArray();
-
-                foreach (Uri allowListUrl in _dnsServer.BlockListZoneManager.AllowListUrls)
-                    jsonWriter.WriteValue("!" + allowListUrl.AbsoluteUri);
-
-                foreach (Uri blockListUrl in _dnsServer.BlockListZoneManager.BlockListUrls)
-                    jsonWriter.WriteValue(blockListUrl.AbsoluteUri);
-
-                jsonWriter.WriteEndArray();
-            }
-
-            jsonWriter.WritePropertyName("blockListUpdateIntervalHours");
-            jsonWriter.WriteValue(_blockListUpdateIntervalHours);
-
-            if (_blockListUpdateTimer is not null)
-            {
-                DateTime blockListNextUpdatedOn = _blockListLastUpdatedOn.AddHours(_blockListUpdateIntervalHours);
-
-                jsonWriter.WritePropertyName("blockListNextUpdatedOn");
-                jsonWriter.WriteValue(blockListNextUpdatedOn);
-            }
-        }
-
-        private void SetDnsSettings(HttpListenerRequest request, JsonTextWriter jsonWriter)
-        {
-            bool serverDomainChanged = false;
-            bool restartDnsService = false;
-            bool restartWebService = false;
-
-            string strDnsServerDomain = request.QueryString["dnsServerDomain"];
-            if (!string.IsNullOrEmpty(strDnsServerDomain))
-            {
-                serverDomainChanged = !_dnsServer.ServerDomain.Equals(strDnsServerDomain, StringComparison.OrdinalIgnoreCase);
-                _dnsServer.ServerDomain = strDnsServerDomain;
-            }
-
-            string strDnsServerLocalEndPoints = request.QueryString["dnsServerLocalEndPoints"];
-            if (strDnsServerLocalEndPoints != null)
-            {
-                if (string.IsNullOrEmpty(strDnsServerLocalEndPoints))
-                    strDnsServerLocalEndPoints = "0.0.0.0:53,[::]:53";
-
-                string[] strLocalEndPoints = strDnsServerLocalEndPoints.Split(new char[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
-                List<IPEndPoint> localEndPoints = new List<IPEndPoint>(strLocalEndPoints.Length);
-
-                for (int i = 0; i < strLocalEndPoints.Length; i++)
-                {
-                    NameServerAddress nameServer = new NameServerAddress(strLocalEndPoints[i]);
-                    if (nameServer.IPEndPoint != null)
-                        localEndPoints.Add(nameServer.IPEndPoint);
-                }
-
-                if (localEndPoints.Count > 0)
-                {
-                    if (_dnsServer.LocalEndPoints.Count != localEndPoints.Count)
-                    {
-                        restartDnsService = true;
-                    }
-                    else
-                    {
-                        foreach (IPEndPoint currentLocalEP in _dnsServer.LocalEndPoints)
-                        {
-                            if (!localEndPoints.Contains(currentLocalEP))
-                            {
-                                restartDnsService = true;
-                                break;
-                            }
-                        }
-                    }
-
-                    _dnsServer.LocalEndPoints = localEndPoints;
-                }
-            }
-
-            string strWebServiceLocalAddresses = request.QueryString["webServiceLocalAddresses"];
-            if (strWebServiceLocalAddresses != null)
-            {
-                if (string.IsNullOrEmpty(strWebServiceLocalAddresses))
-                    strWebServiceLocalAddresses = "0.0.0.0,[::]";
-
-                string[] strLocalAddresses = strWebServiceLocalAddresses.Split(new char[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
-                List<IPAddress> localAddresses = new List<IPAddress>(strLocalAddresses.Length);
-
-                for (int i = 0; i < strLocalAddresses.Length; i++)
-                {
-                    if (IPAddress.TryParse(strLocalAddresses[i], out IPAddress localAddress))
-                        localAddresses.Add(localAddress);
-                }
-
-                if (localAddresses.Count > 0)
-                {
-                    if (_webServiceLocalAddresses.Count != localAddresses.Count)
-                    {
-                        restartWebService = true;
-                    }
-                    else
-                    {
-                        foreach (IPAddress currentlocalAddress in _webServiceLocalAddresses)
-                        {
-                            if (!localAddresses.Contains(currentlocalAddress))
-                            {
-                                restartWebService = true;
-                                break;
-                            }
-                        }
-                    }
-
-                    _webServiceLocalAddresses = localAddresses;
-                }
-            }
-
-            int oldWebServiceHttpPort = _webServiceHttpPort;
-
-            string strWebServiceHttpPort = request.QueryString["webServiceHttpPort"];
-            if (!string.IsNullOrEmpty(strWebServiceHttpPort))
-            {
-                _webServiceHttpPort = int.Parse(strWebServiceHttpPort);
-
-                if (oldWebServiceHttpPort != _webServiceHttpPort)
-                    restartWebService = true;
-            }
-
-            string strWebServiceEnableTls = request.QueryString["webServiceEnableTls"];
-            if (!string.IsNullOrEmpty(strWebServiceEnableTls))
-            {
-                bool oldWebServiceEnableTls = _webServiceEnableTls;
-
-                _webServiceEnableTls = bool.Parse(strWebServiceEnableTls);
-
-                if (oldWebServiceEnableTls != _webServiceEnableTls)
-                    restartWebService = true;
-            }
-
-            string strWebServiceHttpToTlsRedirect = request.QueryString["webServiceHttpToTlsRedirect"];
-            if (!string.IsNullOrEmpty(strWebServiceHttpToTlsRedirect))
-                _webServiceHttpToTlsRedirect = bool.Parse(strWebServiceHttpToTlsRedirect);
-
-            string strWebServiceTlsPort = request.QueryString["webServiceTlsPort"];
-            if (!string.IsNullOrEmpty(strWebServiceTlsPort))
-            {
-                int oldWebServiceTlsPort = _webServiceTlsPort;
-
-                _webServiceTlsPort = int.Parse(strWebServiceTlsPort);
-
-                if (oldWebServiceTlsPort != _webServiceTlsPort)
-                    restartWebService = true;
-            }
-
-            string strWebServiceUseSelfSignedTlsCertificate = request.QueryString["webServiceUseSelfSignedTlsCertificate"];
-            if (!string.IsNullOrEmpty(strWebServiceUseSelfSignedTlsCertificate))
-                _webServiceUseSelfSignedTlsCertificate = bool.Parse(strWebServiceUseSelfSignedTlsCertificate);
-
-            string strWebServiceTlsCertificatePath = request.QueryString["webServiceTlsCertificatePath"];
-            string strWebServiceTlsCertificatePassword = request.QueryString["webServiceTlsCertificatePassword"];
-            if (string.IsNullOrEmpty(strWebServiceTlsCertificatePath))
-            {
-                _webServiceTlsCertificatePath = null;
-                _webServiceTlsCertificatePassword = "";
-            }
-            else
-            {
-                if (strWebServiceTlsCertificatePassword == "************")
-                    strWebServiceTlsCertificatePassword = _webServiceTlsCertificatePassword;
-
-                if ((strWebServiceTlsCertificatePath != _webServiceTlsCertificatePath) || (strWebServiceTlsCertificatePassword != _webServiceTlsCertificatePassword))
-                {
-                    LoadWebServiceTlsCertificate(strWebServiceTlsCertificatePath, strWebServiceTlsCertificatePassword);
-
-                    _webServiceTlsCertificatePath = strWebServiceTlsCertificatePath;
-                    _webServiceTlsCertificatePassword = strWebServiceTlsCertificatePassword;
-
-                    StartTlsCertificateUpdateTimer();
-                }
-            }
-
-            string enableDnsOverHttp = request.QueryString["enableDnsOverHttp"];
-            if (!string.IsNullOrEmpty(enableDnsOverHttp))
-            {
-                bool oldEnableDnsOverHttp = _dnsServer.EnableDnsOverHttp;
-
-                _dnsServer.EnableDnsOverHttp = bool.Parse(enableDnsOverHttp);
-
-                if (oldEnableDnsOverHttp != _dnsServer.EnableDnsOverHttp)
-                    restartDnsService = true;
-            }
-
-            string strEnableDnsOverTls = request.QueryString["enableDnsOverTls"];
-            if (!string.IsNullOrEmpty(strEnableDnsOverTls))
-            {
-                bool oldEnableDnsOverTls = _dnsServer.EnableDnsOverTls;
-
-                _dnsServer.EnableDnsOverTls = bool.Parse(strEnableDnsOverTls);
-
-                if (oldEnableDnsOverTls != _dnsServer.EnableDnsOverTls)
-                    restartDnsService = true;
-            }
-
-            string strEnableDnsOverHttps = request.QueryString["enableDnsOverHttps"];
-            if (!string.IsNullOrEmpty(strEnableDnsOverHttps))
-            {
-                bool oldEnableDnsOverHttps = _dnsServer.EnableDnsOverHttps;
-
-                _dnsServer.EnableDnsOverHttps = bool.Parse(strEnableDnsOverHttps);
-
-                if (oldEnableDnsOverHttps != _dnsServer.EnableDnsOverHttps)
-                    restartDnsService = true;
-            }
-
-            string strDnsTlsCertificatePath = request.QueryString["dnsTlsCertificatePath"];
-            string strDnsTlsCertificatePassword = request.QueryString["dnsTlsCertificatePassword"];
-            if (string.IsNullOrEmpty(strDnsTlsCertificatePath))
-            {
-                _dnsTlsCertificatePath = null;
-                _dnsTlsCertificatePassword = "";
-            }
-            else
-            {
-                if (strDnsTlsCertificatePassword == "************")
-                    strDnsTlsCertificatePassword = _dnsTlsCertificatePassword;
-
-                if ((strDnsTlsCertificatePath != _dnsTlsCertificatePath) || (strDnsTlsCertificatePassword != _dnsTlsCertificatePassword))
-                {
-                    LoadDnsTlsCertificate(strDnsTlsCertificatePath, strDnsTlsCertificatePassword);
-
-                    _dnsTlsCertificatePath = strDnsTlsCertificatePath;
-                    _dnsTlsCertificatePassword = strDnsTlsCertificatePassword;
-
-                    StartTlsCertificateUpdateTimer();
-                }
-            }
-
-            string strTsigKeys = request.QueryString["tsigKeys"];
-            if (!string.IsNullOrEmpty(strTsigKeys))
-            {
-                if (strTsigKeys == "false")
-                {
-                    _dnsServer.TsigKeys = null;
-                }
-                else
-                {
-                    string[] strTsigKeyParts = strTsigKeys.Split('|');
-                    Dictionary<string, TsigKey> tsigKeys = new Dictionary<string, TsigKey>(strTsigKeyParts.Length);
-
-                    for (int i = 0; i < strTsigKeyParts.Length; i += 3)
-                    {
-                        string keyName = strTsigKeyParts[i + 0].ToLower();
-                        string sharedSecret = strTsigKeyParts[i + 1];
-                        string algorithmName = strTsigKeyParts[i + 2];
-
-                        if (sharedSecret.Length == 0)
-                        {
-                            byte[] key = new byte[32];
-                            _rng.GetBytes(key);
-
-                            tsigKeys.Add(keyName, new TsigKey(keyName, Convert.ToBase64String(key), algorithmName));
-                        }
-                        else
-                        {
-                            tsigKeys.Add(keyName, new TsigKey(keyName, sharedSecret, algorithmName));
-                        }
-                    }
-
-                    _dnsServer.TsigKeys = tsigKeys;
-                }
-            }
-
-            string strDefaultRecordTtl = request.QueryString["defaultRecordTtl"];
-            if (!string.IsNullOrEmpty(strDefaultRecordTtl))
-                _zonesApi.DefaultRecordTtl = uint.Parse(strDefaultRecordTtl);
-
-            string strPreferIPv6 = request.QueryString["preferIPv6"];
-            if (!string.IsNullOrEmpty(strPreferIPv6))
-                _dnsServer.PreferIPv6 = bool.Parse(strPreferIPv6);
-
-            string strUdpPayloadSize = request.QueryString["udpPayloadSize"];
-            if (!string.IsNullOrEmpty(strUdpPayloadSize))
-                _dnsServer.UdpPayloadSize = ushort.Parse(strUdpPayloadSize);
-
-            string strDnssecValidation = request.QueryString["dnssecValidation"];
-            if (!string.IsNullOrEmpty(strDnssecValidation))
-                _dnsServer.DnssecValidation = bool.Parse(strDnssecValidation);
-
-            string strResolverRetries = request.QueryString["resolverRetries"];
-            if (!string.IsNullOrEmpty(strResolverRetries))
-                _dnsServer.ResolverRetries = int.Parse(strResolverRetries);
-
-            string strResolverTimeout = request.QueryString["resolverTimeout"];
-            if (!string.IsNullOrEmpty(strResolverTimeout))
-                _dnsServer.ResolverTimeout = int.Parse(strResolverTimeout);
-
-            string strResolverMaxStackCount = request.QueryString["resolverMaxStackCount"];
-            if (!string.IsNullOrEmpty(strResolverMaxStackCount))
-                _dnsServer.ResolverMaxStackCount = int.Parse(strResolverMaxStackCount);
-
-            string strForwarderRetries = request.QueryString["forwarderRetries"];
-            if (!string.IsNullOrEmpty(strForwarderRetries))
-                _dnsServer.ForwarderRetries = int.Parse(strForwarderRetries);
-
-            string strForwarderTimeout = request.QueryString["forwarderTimeout"];
-            if (!string.IsNullOrEmpty(strForwarderTimeout))
-                _dnsServer.ForwarderTimeout = int.Parse(strForwarderTimeout);
-
-            string strForwarderConcurrency = request.QueryString["forwarderConcurrency"];
-            if (!string.IsNullOrEmpty(strForwarderConcurrency))
-                _dnsServer.ForwarderConcurrency = int.Parse(strForwarderConcurrency);
-
-            string strClientTimeout = request.QueryString["clientTimeout"];
-            if (!string.IsNullOrEmpty(strClientTimeout))
-                _dnsServer.ClientTimeout = int.Parse(strClientTimeout);
-
-            string strTcpSendTimeout = request.QueryString["tcpSendTimeout"];
-            if (!string.IsNullOrEmpty(strTcpSendTimeout))
-                _dnsServer.TcpSendTimeout = int.Parse(strTcpSendTimeout);
-
-            string strTcpReceiveTimeout = request.QueryString["tcpReceiveTimeout"];
-            if (!string.IsNullOrEmpty(strTcpReceiveTimeout))
-                _dnsServer.TcpReceiveTimeout = int.Parse(strTcpReceiveTimeout);
-
-            string strEnableLogging = request.QueryString["enableLogging"];
-            if (!string.IsNullOrEmpty(strEnableLogging))
-                _log.EnableLogging = bool.Parse(strEnableLogging);
-
-            string strLogQueries = request.QueryString["logQueries"];
-            if (!string.IsNullOrEmpty(strLogQueries))
-            {
-                if (bool.Parse(strLogQueries))
-                    _dnsServer.QueryLogManager = _log;
-                else
-                    _dnsServer.QueryLogManager = null;
-            }
-
-            string strUseLocalTime = request.QueryString["useLocalTime"];
-            if (!string.IsNullOrEmpty(strUseLocalTime))
-                _log.UseLocalTime = bool.Parse(strUseLocalTime);
-
-            string strLogFolder = request.QueryString["logFolder"];
-            if (!string.IsNullOrEmpty(strLogFolder))
-                _log.LogFolder = strLogFolder;
-
-            string strMaxLogFileDays = request.QueryString["maxLogFileDays"];
-            if (!string.IsNullOrEmpty(strMaxLogFileDays))
-                _log.MaxLogFileDays = int.Parse(strMaxLogFileDays);
-
-            string strMaxStatFileDays = request.QueryString["maxStatFileDays"];
-            if (!string.IsNullOrEmpty(strMaxStatFileDays))
-                _dnsServer.StatsManager.MaxStatFileDays = int.Parse(strMaxStatFileDays);
-
-            string strRecursion = request.QueryString["recursion"];
-            if (!string.IsNullOrEmpty(strRecursion))
-                _dnsServer.Recursion = Enum.Parse<DnsServerRecursion>(strRecursion, true);
-
-            string strRecursionDeniedNetworks = request.QueryString["recursionDeniedNetworks"];
-            if (!string.IsNullOrEmpty(strRecursionDeniedNetworks))
-            {
-                if (strRecursionDeniedNetworks == "false")
-                {
-                    _dnsServer.RecursionDeniedNetworks = null;
-                }
-                else
-                {
-                    string[] strNetworks = strRecursionDeniedNetworks.Split(new char[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
-
-                    NetworkAddress[] networks = new NetworkAddress[strNetworks.Length];
-
-                    for (int i = 0; i < networks.Length; i++)
-                        networks[i] = NetworkAddress.Parse(strNetworks[i]);
-
-                    _dnsServer.RecursionDeniedNetworks = networks;
-                }
-            }
-
-            string strRecursionAllowedNetworks = request.QueryString["recursionAllowedNetworks"];
-            if (!string.IsNullOrEmpty(strRecursionAllowedNetworks))
-            {
-                if (strRecursionAllowedNetworks == "false")
-                {
-                    _dnsServer.RecursionAllowedNetworks = null;
-                }
-                else
-                {
-                    string[] strNetworks = strRecursionAllowedNetworks.Split(new char[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
-
-                    NetworkAddress[] networks = new NetworkAddress[strNetworks.Length];
-
-                    for (int i = 0; i < networks.Length; i++)
-                        networks[i] = NetworkAddress.Parse(strNetworks[i]);
-
-                    _dnsServer.RecursionAllowedNetworks = networks;
-                }
-            }
-
-            string strRandomizeName = request.QueryString["randomizeName"];
-            if (!string.IsNullOrEmpty(strRandomizeName))
-                _dnsServer.RandomizeName = bool.Parse(strRandomizeName);
-
-            string strQnameMinimization = request.QueryString["qnameMinimization"];
-            if (!string.IsNullOrEmpty(strQnameMinimization))
-                _dnsServer.QnameMinimization = bool.Parse(strQnameMinimization);
-
-            string strNsRevalidation = request.QueryString["nsRevalidation"];
-            if (!string.IsNullOrEmpty(strNsRevalidation))
-                _dnsServer.NsRevalidation = bool.Parse(strNsRevalidation);
-
-            string strQpmLimitRequests = request.QueryString["qpmLimitRequests"];
-            if (!string.IsNullOrEmpty(strQpmLimitRequests))
-                _dnsServer.QpmLimitRequests = int.Parse(strQpmLimitRequests);
-
-            string strQpmLimitErrors = request.QueryString["qpmLimitErrors"];
-            if (!string.IsNullOrEmpty(strQpmLimitErrors))
-                _dnsServer.QpmLimitErrors = int.Parse(strQpmLimitErrors);
-
-            string strQpmLimitSampleMinutes = request.QueryString["qpmLimitSampleMinutes"];
-            if (!string.IsNullOrEmpty(strQpmLimitSampleMinutes))
-                _dnsServer.QpmLimitSampleMinutes = int.Parse(strQpmLimitSampleMinutes);
-
-            string strQpmLimitIPv4PrefixLength = request.QueryString["qpmLimitIPv4PrefixLength"];
-            if (!string.IsNullOrEmpty(strQpmLimitIPv4PrefixLength))
-                _dnsServer.QpmLimitIPv4PrefixLength = int.Parse(strQpmLimitIPv4PrefixLength);
-
-            string strQpmLimitIPv6PrefixLength = request.QueryString["qpmLimitIPv6PrefixLength"];
-            if (!string.IsNullOrEmpty(strQpmLimitIPv6PrefixLength))
-                _dnsServer.QpmLimitIPv6PrefixLength = int.Parse(strQpmLimitIPv6PrefixLength);
-
-            string strServeStale = request.QueryString["serveStale"];
-            if (!string.IsNullOrEmpty(strServeStale))
-                _dnsServer.ServeStale = bool.Parse(strServeStale);
-
-            string strServeStaleTtl = request.QueryString["serveStaleTtl"];
-            if (!string.IsNullOrEmpty(strServeStaleTtl))
-                _dnsServer.CacheZoneManager.ServeStaleTtl = uint.Parse(strServeStaleTtl);
-
-            string strCacheMaximumEntries = request.QueryString["cacheMaximumEntries"];
-            if (!string.IsNullOrEmpty(strCacheMaximumEntries))
-                _dnsServer.CacheZoneManager.MaximumEntries = long.Parse(strCacheMaximumEntries);
-
-            string strCacheMinimumRecordTtl = request.QueryString["cacheMinimumRecordTtl"];
-            if (!string.IsNullOrEmpty(strCacheMinimumRecordTtl))
-                _dnsServer.CacheZoneManager.MinimumRecordTtl = uint.Parse(strCacheMinimumRecordTtl);
-
-            string strCacheMaximumRecordTtl = request.QueryString["cacheMaximumRecordTtl"];
-            if (!string.IsNullOrEmpty(strCacheMaximumRecordTtl))
-                _dnsServer.CacheZoneManager.MaximumRecordTtl = uint.Parse(strCacheMaximumRecordTtl);
-
-            string strCacheNegativeRecordTtl = request.QueryString["cacheNegativeRecordTtl"];
-            if (!string.IsNullOrEmpty(strCacheNegativeRecordTtl))
-                _dnsServer.CacheZoneManager.NegativeRecordTtl = uint.Parse(strCacheNegativeRecordTtl);
-
-            string strCacheFailureRecordTtl = request.QueryString["cacheFailureRecordTtl"];
-            if (!string.IsNullOrEmpty(strCacheFailureRecordTtl))
-                _dnsServer.CacheZoneManager.FailureRecordTtl = uint.Parse(strCacheFailureRecordTtl);
-
-            string strCachePrefetchEligibility = request.QueryString["cachePrefetchEligibility"];
-            if (!string.IsNullOrEmpty(strCachePrefetchEligibility))
-                _dnsServer.CachePrefetchEligibility = int.Parse(strCachePrefetchEligibility);
-
-            string strCachePrefetchTrigger = request.QueryString["cachePrefetchTrigger"];
-            if (!string.IsNullOrEmpty(strCachePrefetchTrigger))
-                _dnsServer.CachePrefetchTrigger = int.Parse(strCachePrefetchTrigger);
-
-            string strCachePrefetchSampleIntervalInMinutes = request.QueryString["cachePrefetchSampleIntervalInMinutes"];
-            if (!string.IsNullOrEmpty(strCachePrefetchSampleIntervalInMinutes))
-                _dnsServer.CachePrefetchSampleIntervalInMinutes = int.Parse(strCachePrefetchSampleIntervalInMinutes);
-
-            string strCachePrefetchSampleEligibilityHitsPerHour = request.QueryString["cachePrefetchSampleEligibilityHitsPerHour"];
-            if (!string.IsNullOrEmpty(strCachePrefetchSampleEligibilityHitsPerHour))
-                _dnsServer.CachePrefetchSampleEligibilityHitsPerHour = int.Parse(strCachePrefetchSampleEligibilityHitsPerHour);
-
-            string strProxyType = request.QueryString["proxyType"];
-            if (!string.IsNullOrEmpty(strProxyType))
-            {
-                NetProxyType proxyType = Enum.Parse<NetProxyType>(strProxyType, true);
-                if (proxyType == NetProxyType.None)
-                {
-                    _dnsServer.Proxy = null;
-                }
-                else
-                {
-                    NetworkCredential credential = null;
-
-                    string strUsername = request.QueryString["proxyUsername"];
-                    if (!string.IsNullOrEmpty(strUsername))
-                        credential = new NetworkCredential(strUsername, request.QueryString["proxyPassword"]);
-
-                    _dnsServer.Proxy = NetProxy.CreateProxy(proxyType, request.QueryString["proxyAddress"], int.Parse(request.QueryString["proxyPort"]), credential);
-
-                    string strProxyBypass = request.QueryString["proxyBypass"];
-                    if (!string.IsNullOrEmpty(strProxyBypass))
-                    {
-                        string[] strBypassList = strProxyBypass.Split(new char[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
-                        List<NetProxyBypassItem> bypassList = new List<NetProxyBypassItem>(strBypassList.Length);
-
-                        for (int i = 0; i < strBypassList.Length; i++)
-                            bypassList.Add(new NetProxyBypassItem(strBypassList[i]));
-
-                        _dnsServer.Proxy.BypassList = bypassList;
-                    }
-                }
-            }
-
-            DnsTransportProtocol forwarderProtocol = DnsTransportProtocol.Udp;
-            string strForwarderProtocol = request.QueryString["forwarderProtocol"];
-            if (!string.IsNullOrEmpty(strForwarderProtocol))
-                forwarderProtocol = Enum.Parse<DnsTransportProtocol>(strForwarderProtocol, true);
-
-            string strForwarders = request.QueryString["forwarders"];
-            if (!string.IsNullOrEmpty(strForwarders))
-            {
-                if (strForwarders == "false")
-                {
-                    _dnsServer.Forwarders = null;
-                }
-                else
-                {
-                    string[] strForwardersList = strForwarders.Split(new char[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
-                    NameServerAddress[] forwarders = new NameServerAddress[strForwardersList.Length];
-
-                    for (int i = 0; i < strForwardersList.Length; i++)
-                    {
-                        NameServerAddress forwarder = new NameServerAddress(strForwardersList[i]);
-
-                        if (forwarder.Protocol != forwarderProtocol)
-                            forwarder = forwarder.ChangeProtocol(forwarderProtocol);
-
-                        forwarders[i] = forwarder;
-                    }
-
-                    _dnsServer.Forwarders = forwarders;
-                }
-            }
-
-            string strEnableBlocking = request.QueryString["enableBlocking"];
-            if (!string.IsNullOrEmpty(strEnableBlocking))
-            {
-                _dnsServer.EnableBlocking = bool.Parse(strEnableBlocking);
-                if (_dnsServer.EnableBlocking)
-                {
-                    if (_temporaryDisableBlockingTimer is not null)
-                        _temporaryDisableBlockingTimer.Dispose();
-                }
-            }
-
-            string strAllowTxtBlockingReport = request.QueryString["allowTxtBlockingReport"];
-            if (!string.IsNullOrEmpty(strAllowTxtBlockingReport))
-                _dnsServer.AllowTxtBlockingReport = bool.Parse(strAllowTxtBlockingReport);
-
-            string strBlockingType = request.QueryString["blockingType"];
-            if (!string.IsNullOrEmpty(strBlockingType))
-                _dnsServer.BlockingType = Enum.Parse<DnsServerBlockingType>(strBlockingType, true);
-
-            string strCustomBlockingAddresses = request.QueryString["customBlockingAddresses"];
-            if (!string.IsNullOrEmpty(strCustomBlockingAddresses))
-            {
-                if (strCustomBlockingAddresses == "false")
-                {
-                    _dnsServer.CustomBlockingARecords = null;
-                    _dnsServer.CustomBlockingAAAARecords = null;
-                }
-                else
-                {
-                    string[] strAddresses = strCustomBlockingAddresses.Split(new char[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
-
-                    List<DnsARecordData> dnsARecords = new List<DnsARecordData>();
-                    List<DnsAAAARecordData> dnsAAAARecords = new List<DnsAAAARecordData>();
-
-                    foreach (string strAddress in strAddresses)
-                    {
-                        if (IPAddress.TryParse(strAddress, out IPAddress customAddress))
-                        {
-                            switch (customAddress.AddressFamily)
-                            {
-                                case AddressFamily.InterNetwork:
-                                    dnsARecords.Add(new DnsARecordData(customAddress));
-                                    break;
-
-                                case AddressFamily.InterNetworkV6:
-                                    dnsAAAARecords.Add(new DnsAAAARecordData(customAddress));
-                                    break;
-                            }
-                        }
-                    }
-
-                    _dnsServer.CustomBlockingARecords = dnsARecords;
-                    _dnsServer.CustomBlockingAAAARecords = dnsAAAARecords;
-                }
-            }
-
-            string strBlockListUrls = request.QueryString["blockListUrls"];
-            if (!string.IsNullOrEmpty(strBlockListUrls))
-            {
-                if (strBlockListUrls == "false")
-                {
-                    StopBlockListUpdateTimer();
-
-                    _dnsServer.BlockListZoneManager.AllowListUrls.Clear();
-                    _dnsServer.BlockListZoneManager.BlockListUrls.Clear();
-                    _dnsServer.BlockListZoneManager.Flush();
-                }
-                else
-                {
-                    bool updated = false;
-
-                    string[] strBlockListUrlList = strBlockListUrls.Split(new char[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
-
-                    if (oldWebServiceHttpPort != _webServiceHttpPort)
-                    {
-                        for (int i = 0; i < strBlockListUrlList.Length; i++)
-                        {
-                            if (strBlockListUrlList[i].Contains("http://localhost:" + oldWebServiceHttpPort + "/blocklist.txt"))
-                            {
-                                strBlockListUrlList[i] = "http://localhost:" + _webServiceHttpPort + "/blocklist.txt";
-                                updated = true;
-                                break;
-                            }
-                        }
-                    }
-
-                    if (!updated)
-                    {
-                        if (strBlockListUrlList.Length != (_dnsServer.BlockListZoneManager.AllowListUrls.Count + _dnsServer.BlockListZoneManager.BlockListUrls.Count))
-                        {
-                            updated = true;
-                        }
-                        else
-                        {
-                            foreach (string strBlockListUrl in strBlockListUrlList)
-                            {
-                                if (strBlockListUrl.StartsWith("!"))
-                                {
-                                    string strAllowListUrl = strBlockListUrl.Substring(1);
-
-                                    if (!_dnsServer.BlockListZoneManager.AllowListUrls.Contains(new Uri(strAllowListUrl)))
-                                    {
-                                        updated = true;
-                                        break;
-                                    }
-                                }
-                                else
-                                {
-                                    if (!_dnsServer.BlockListZoneManager.BlockListUrls.Contains(new Uri(strBlockListUrl)))
-                                    {
-                                        updated = true;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if (updated)
-                    {
-                        _dnsServer.BlockListZoneManager.AllowListUrls.Clear();
-                        _dnsServer.BlockListZoneManager.BlockListUrls.Clear();
-
-                        foreach (string strBlockListUrl in strBlockListUrlList)
-                        {
-                            if (strBlockListUrl.StartsWith("!"))
-                            {
-                                Uri allowListUrl = new Uri(strBlockListUrl.Substring(1));
-
-                                if (!_dnsServer.BlockListZoneManager.AllowListUrls.Contains(allowListUrl))
-                                    _dnsServer.BlockListZoneManager.AllowListUrls.Add(allowListUrl);
-                            }
-                            else
-                            {
-                                Uri blockListUrl = new Uri(strBlockListUrl);
-
-                                if (!_dnsServer.BlockListZoneManager.BlockListUrls.Contains(blockListUrl))
-                                    _dnsServer.BlockListZoneManager.BlockListUrls.Add(blockListUrl);
-                            }
-                        }
-
-                        ForceUpdateBlockLists();
-                    }
-                }
-            }
-
-            string strBlockListUpdateIntervalHours = request.QueryString["blockListUpdateIntervalHours"];
-            if (!string.IsNullOrEmpty(strBlockListUpdateIntervalHours))
-            {
-                int blockListUpdateIntervalHours = int.Parse(strBlockListUpdateIntervalHours);
-
-                if ((blockListUpdateIntervalHours < 1) || (blockListUpdateIntervalHours > 168))
-                    throw new DnsWebServiceException("Parameter `blockListUpdateIntervalHours` must be between 1 hour and 168 hours (7 days).");
-
-                _blockListUpdateIntervalHours = blockListUpdateIntervalHours;
-            }
-
-            if ((_webServiceTlsCertificatePath == null) && (_dnsTlsCertificatePath == null))
-                StopTlsCertificateUpdateTimer();
-
-            SelfSignedCertCheck(serverDomainChanged, true);
-
-            if (_webServiceEnableTls && string.IsNullOrEmpty(_webServiceTlsCertificatePath) && !_webServiceUseSelfSignedTlsCertificate)
-            {
-                //disable TLS
-                _webServiceEnableTls = false;
-                restartWebService = true;
-            }
-
-            SaveConfigFile();
-            _log.Save();
-
-            _log.Write(GetRequestRemoteEndPoint(request), "[" + GetSession(request).Username + "] DNS Settings were updated {dnsServerDomain: " + _dnsServer.ServerDomain + "; dnsServerLocalEndPoints: " + strDnsServerLocalEndPoints + "; webServiceLocalAddresses: " + strWebServiceLocalAddresses + "; webServiceHttpPort: " + _webServiceHttpPort + "; webServiceEnableTls: " + strWebServiceEnableTls + "; webServiceHttpToTlsRedirect: " + strWebServiceHttpToTlsRedirect + "; webServiceTlsPort: " + strWebServiceTlsPort + "; webServiceUseSelfSignedTlsCertificate: " + _webServiceUseSelfSignedTlsCertificate + "; webServiceTlsCertificatePath: " + strWebServiceTlsCertificatePath + "; enableDnsOverHttp: " + _dnsServer.EnableDnsOverHttp + "; enableDnsOverTls: " + _dnsServer.EnableDnsOverTls + "; enableDnsOverHttps: " + _dnsServer.EnableDnsOverHttps + "; dnsTlsCertificatePath: " + _dnsTlsCertificatePath + "; defaultRecordTtl: " + _zonesApi.DefaultRecordTtl + "; preferIPv6: " + _dnsServer.PreferIPv6 + "; enableLogging: " + strEnableLogging + "; logQueries: " + (_dnsServer.QueryLogManager != null) + "; useLocalTime: " + strUseLocalTime + "; logFolder: " + strLogFolder + "; maxLogFileDays: " + strMaxLogFileDays + "; recursion: " + _dnsServer.Recursion.ToString() + "; randomizeName: " + strRandomizeName + "; qnameMinimization: " + strQnameMinimization + "; serveStale: " + strServeStale + "; serveStaleTtl: " + strServeStaleTtl + "; cachePrefetchEligibility: " + strCachePrefetchEligibility + "; cachePrefetchTrigger: " + strCachePrefetchTrigger + "; cachePrefetchSampleIntervalInMinutes: " + strCachePrefetchSampleIntervalInMinutes + "; cachePrefetchSampleEligibilityHitsPerHour: " + strCachePrefetchSampleEligibilityHitsPerHour + "; proxyType: " + strProxyType + "; forwarders: " + strForwarders + "; forwarderProtocol: " + strForwarderProtocol + "; enableBlocking: " + _dnsServer.EnableBlocking + "; allowTxtBlockingReport: " + _dnsServer.AllowTxtBlockingReport + "; blockingType: " + _dnsServer.BlockingType.ToString() + "; blockListUrl: " + strBlockListUrls + "; blockListUpdateIntervalHours: " + strBlockListUpdateIntervalHours + ";}");
-
-            GetDnsSettings(jsonWriter);
-
-            RestartService(restartDnsService, restartWebService);
-        }
-
-        private void SelfSignedCertCheck(bool generateNew, bool throwException)
-        {
-            string selfSignedCertificateFilePath = Path.Combine(_configFolder, "cert.pfx");
-
-            if (_webServiceUseSelfSignedTlsCertificate)
-            {
-                if (generateNew || !File.Exists(selfSignedCertificateFilePath))
-                {
-                    RSA rsa = RSA.Create(2048);
-                    CertificateRequest req = new CertificateRequest("cn=" + _dnsServer.ServerDomain, rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
-                    X509Certificate2 cert = req.CreateSelfSigned(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddYears(5));
-
-                    File.WriteAllBytes(selfSignedCertificateFilePath, cert.Export(X509ContentType.Pkcs12, null as string));
-                }
-
-                if (_webServiceEnableTls && string.IsNullOrEmpty(_webServiceTlsCertificatePath))
-                {
-                    try
-                    {
-                        LoadWebServiceTlsCertificate(selfSignedCertificateFilePath, null);
-                    }
-                    catch (Exception ex)
-                    {
-                        _log.Write("DNS Server encountered an error while loading self signed Web Service TLS certificate: " + selfSignedCertificateFilePath + "\r\n" + ex.ToString());
-
-                        if (throwException)
-                            throw;
-                    }
-                }
-            }
-            else
-            {
-                File.Delete(selfSignedCertificateFilePath);
-            }
-        }
-
-        private void RestartService(bool restartDnsService, bool restartWebService)
-        {
-            if (restartDnsService)
-            {
-                _ = Task.Run(delegate ()
-                {
-                    _log.Write("Attempting to restart DNS service.");
-
-                    try
-                    {
-                        _dnsServer.Stop();
-                        _dnsServer.Start();
-
-                        _log.Write("DNS service was restarted successfully.");
-                    }
-                    catch (Exception ex)
-                    {
-                        _log.Write("Failed to restart DNS service.");
-                        _log.Write(ex);
-                    }
-                });
-            }
-
-            if (restartWebService)
-            {
-                _ = Task.Run(async delegate ()
-                {
-                    await Task.Delay(2000); //wait for this HTTP response to be delivered before stopping web server
-
-                    _log.Write("Attempting to restart web service.");
-
-                    try
-                    {
-                        StopDnsWebService();
-                        StartDnsWebService();
-
-                        _log.Write("Web service was restarted successfully.");
-                    }
-                    catch (Exception ex)
-                    {
-                        _log.Write("Failed to restart web service.");
-                        _log.Write(ex);
-                    }
-                });
-            }
-        }
-
-        private async Task BackupSettingsAsync(HttpListenerRequest request, HttpListenerResponse response)
-        {
-            bool blockLists = false;
-            bool logs = false;
-            bool scopes = false;
-            bool apps = false;
-            bool stats = false;
-            bool zones = false;
-            bool allowedZones = false;
-            bool blockedZones = false;
-            bool dnsSettings = false;
-            bool logSettings = false;
-
-            string strBlockLists = request.QueryString["blockLists"];
-            if (!string.IsNullOrEmpty(strBlockLists))
-                blockLists = bool.Parse(strBlockLists);
-
-            string strLogs = request.QueryString["logs"];
-            if (!string.IsNullOrEmpty(strLogs))
-                logs = bool.Parse(strLogs);
-
-            string strScopes = request.QueryString["scopes"];
-            if (!string.IsNullOrEmpty(strScopes))
-                scopes = bool.Parse(strScopes);
-
-            string strApps = request.QueryString["apps"];
-            if (!string.IsNullOrEmpty(strApps))
-                apps = bool.Parse(strApps);
-
-            string strStats = request.QueryString["stats"];
-            if (!string.IsNullOrEmpty(strStats))
-                stats = bool.Parse(strStats);
-
-            string strZones = request.QueryString["zones"];
-            if (!string.IsNullOrEmpty(strZones))
-                zones = bool.Parse(strZones);
-
-            string strAllowedZones = request.QueryString["allowedZones"];
-            if (!string.IsNullOrEmpty(strAllowedZones))
-                allowedZones = bool.Parse(strAllowedZones);
-
-            string strBlockedZones = request.QueryString["blockedZones"];
-            if (!string.IsNullOrEmpty(strBlockedZones))
-                blockedZones = bool.Parse(strBlockedZones);
-
-            string strDnsSettings = request.QueryString["dnsSettings"];
-            if (!string.IsNullOrEmpty(strDnsSettings))
-                dnsSettings = bool.Parse(strDnsSettings);
-
-            string strLogSettings = request.QueryString["logSettings"];
-            if (!string.IsNullOrEmpty(strLogSettings))
-                logSettings = bool.Parse(strLogSettings);
-
-            string tmpFile = Path.GetTempFileName();
-            try
-            {
-                using (FileStream backupZipStream = new FileStream(tmpFile, FileMode.Create, FileAccess.ReadWrite))
-                {
-                    //create backup zip
-                    using (ZipArchive backupZip = new ZipArchive(backupZipStream, ZipArchiveMode.Create, true, Encoding.UTF8))
-                    {
-                        if (blockLists)
-                        {
-                            string[] blockListFiles = Directory.GetFiles(Path.Combine(_configFolder, "blocklists"), "*", SearchOption.TopDirectoryOnly);
-                            foreach (string blockListFile in blockListFiles)
-                            {
-                                string entryName = "blocklists/" + Path.GetFileName(blockListFile);
-                                backupZip.CreateEntryFromFile(blockListFile, entryName);
-                            }
-                        }
-
-                        if (logs)
-                        {
-                            string[] logFiles = Directory.GetFiles(_log.LogFolderAbsolutePath, "*.log", SearchOption.TopDirectoryOnly);
-                            foreach (string logFile in logFiles)
-                            {
-                                string entryName = "logs/" + Path.GetFileName(logFile);
-
-                                if (logFile.Equals(_log.CurrentLogFile, StringComparison.OrdinalIgnoreCase))
-                                {
-                                    using (FileStream fS = new FileStream(logFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-                                    {
-                                        ZipArchiveEntry entry = backupZip.CreateEntry(entryName);
-
-                                        using (Stream s = entry.Open())
-                                        {
-                                            await fS.CopyToAsync(s);
-                                        }
-                                    }
-                                }
-                                else
-                                {
-                                    backupZip.CreateEntryFromFile(logFile, entryName);
-                                }
-                            }
-                        }
-
-                        if (scopes)
-                        {
-                            string[] scopeFiles = Directory.GetFiles(Path.Combine(_configFolder, "scopes"), "*.scope", SearchOption.TopDirectoryOnly);
-                            foreach (string scopeFile in scopeFiles)
-                            {
-                                string entryName = "scopes/" + Path.GetFileName(scopeFile);
-                                backupZip.CreateEntryFromFile(scopeFile, entryName);
-                            }
-                        }
-
-                        if (apps)
-                        {
-                            string[] appFiles = Directory.GetFiles(Path.Combine(_configFolder, "apps"), "*", SearchOption.AllDirectories);
-                            foreach (string appFile in appFiles)
-                            {
-                                string entryName = appFile.Substring(_configFolder.Length);
-
-                                if (Path.DirectorySeparatorChar != '/')
-                                    entryName = entryName.Replace(Path.DirectorySeparatorChar, '/');
-
-                                entryName = entryName.TrimStart('/');
-
-                                backupZip.CreateEntryFromFile(appFile, entryName);
-                            }
-                        }
-
-                        if (stats)
-                        {
-                            string[] hourlyStatsFiles = Directory.GetFiles(Path.Combine(_configFolder, "stats"), "*.stat", SearchOption.TopDirectoryOnly);
-                            foreach (string hourlyStatsFile in hourlyStatsFiles)
-                            {
-                                string entryName = "stats/" + Path.GetFileName(hourlyStatsFile);
-                                backupZip.CreateEntryFromFile(hourlyStatsFile, entryName);
-                            }
-
-                            string[] dailyStatsFiles = Directory.GetFiles(Path.Combine(_configFolder, "stats"), "*.dstat", SearchOption.TopDirectoryOnly);
-                            foreach (string dailyStatsFile in dailyStatsFiles)
-                            {
-                                string entryName = "stats/" + Path.GetFileName(dailyStatsFile);
-                                backupZip.CreateEntryFromFile(dailyStatsFile, entryName);
-                            }
-                        }
-
-                        if (zones)
-                        {
-                            string[] zoneFiles = Directory.GetFiles(Path.Combine(_configFolder, "zones"), "*.zone", SearchOption.TopDirectoryOnly);
-                            foreach (string zoneFile in zoneFiles)
-                            {
-                                string entryName = "zones/" + Path.GetFileName(zoneFile);
-                                backupZip.CreateEntryFromFile(zoneFile, entryName);
-                            }
-                        }
-
-                        if (allowedZones)
-                        {
-                            string allowedZonesFile = Path.Combine(_configFolder, "allowed.config");
-
-                            if (File.Exists(allowedZonesFile))
-                                backupZip.CreateEntryFromFile(allowedZonesFile, "allowed.config");
-                        }
-
-                        if (blockedZones)
-                        {
-                            string blockedZonesFile = Path.Combine(_configFolder, "blocked.config");
-
-                            if (File.Exists(blockedZonesFile))
-                                backupZip.CreateEntryFromFile(blockedZonesFile, "blocked.config");
-                        }
-
-                        if (dnsSettings)
-                        {
-                            string dnsSettingsFile = Path.Combine(_configFolder, "dns.config");
-
-                            if (File.Exists(dnsSettingsFile))
-                                backupZip.CreateEntryFromFile(dnsSettingsFile, "dns.config");
-                        }
-
-                        if (logSettings)
-                        {
-                            string logSettingsFile = Path.Combine(_configFolder, "log.config");
-
-                            if (File.Exists(logSettingsFile))
-                                backupZip.CreateEntryFromFile(logSettingsFile, "log.config");
-                        }
-                    }
-
-                    //send zip file
-                    backupZipStream.Position = 0;
-
-                    response.ContentType = "application/zip";
-                    response.ContentLength64 = backupZipStream.Length;
-                    response.AddHeader("Content-Disposition", "attachment;filename=DnsServerBackup.zip");
-
-                    using (Stream output = response.OutputStream)
-                    {
-                        await backupZipStream.CopyToAsync(output);
-                    }
-                }
-            }
-            finally
-            {
-                try
-                {
-                    File.Delete(tmpFile);
-                }
-                catch (Exception ex)
-                {
-                    _log.Write(ex);
-                }
-            }
-
-            _log.Write(GetRequestRemoteEndPoint(request), "[" + GetSession(request).Username + "] Settings backup zip file was exported.");
-        }
-
-        private async Task RestoreSettingsAsync(HttpListenerRequest request, JsonTextWriter jsonWriter)
-        {
-            bool blockLists = false;
-            bool logs = false;
-            bool scopes = false;
-            bool apps = false;
-            bool stats = false;
-            bool zones = false;
-            bool allowedZones = false;
-            bool blockedZones = false;
-            bool dnsSettings = false;
-            bool logSettings = false;
-
-            bool deleteExistingFiles = false;
-
-            string strBlockLists = request.QueryString["blockLists"];
-            if (!string.IsNullOrEmpty(strBlockLists))
-                blockLists = bool.Parse(strBlockLists);
-
-            string strLogs = request.QueryString["logs"];
-            if (!string.IsNullOrEmpty(strLogs))
-                logs = bool.Parse(strLogs);
-
-            string strScopes = request.QueryString["scopes"];
-            if (!string.IsNullOrEmpty(strScopes))
-                scopes = bool.Parse(strScopes);
-
-            string strApps = request.QueryString["apps"];
-            if (!string.IsNullOrEmpty(strApps))
-                apps = bool.Parse(strApps);
-
-            string strStats = request.QueryString["stats"];
-            if (!string.IsNullOrEmpty(strStats))
-                stats = bool.Parse(strStats);
-
-            string strZones = request.QueryString["zones"];
-            if (!string.IsNullOrEmpty(strZones))
-                zones = bool.Parse(strZones);
-
-            string strAllowedZones = request.QueryString["allowedZones"];
-            if (!string.IsNullOrEmpty(strAllowedZones))
-                allowedZones = bool.Parse(strAllowedZones);
-
-            string strBlockedZones = request.QueryString["blockedZones"];
-            if (!string.IsNullOrEmpty(strBlockedZones))
-                blockedZones = bool.Parse(strBlockedZones);
-
-            string strDnsSettings = request.QueryString["dnsSettings"];
-            if (!string.IsNullOrEmpty(strDnsSettings))
-                dnsSettings = bool.Parse(strDnsSettings);
-
-            string strLogSettings = request.QueryString["logSettings"];
-            if (!string.IsNullOrEmpty(strLogSettings))
-                logSettings = bool.Parse(strLogSettings);
-
-            string strDeleteExistingFiles = request.QueryString["deleteExistingFiles"];
-            if (!string.IsNullOrEmpty(strDeleteExistingFiles))
-                deleteExistingFiles = bool.Parse(strDeleteExistingFiles);
-
-            #region skip to content
-
-            int crlfCount = 0;
-            int byteRead;
-
-            while (crlfCount != 4)
-            {
-                byteRead = await request.InputStream.ReadByteValueAsync();
-                switch (byteRead)
-                {
-                    case 13: //CR
-                    case 10: //LF
-                        crlfCount++;
-                        break;
-
-                    default:
-                        crlfCount = 0;
-                        break;
-                }
-            }
-
-            #endregion
-
-            //write to temp file
-            string tmpFile = Path.GetTempFileName();
-            try
-            {
-                using (FileStream fS = new FileStream(tmpFile, FileMode.Create, FileAccess.ReadWrite))
-                {
-                    await request.InputStream.CopyToAsync(fS);
-
-                    fS.Position = 0;
-                    using (ZipArchive backupZip = new ZipArchive(fS, ZipArchiveMode.Read, false, Encoding.UTF8))
-                    {
-                        if (logSettings || logs)
-                        {
-                            //stop logging
-                            _log.StopLogging();
-                        }
-
-                        try
-                        {
-                            if (logSettings)
-                            {
-                                ZipArchiveEntry entry = backupZip.GetEntry("log.config");
-                                if (entry != null)
-                                    entry.ExtractToFile(Path.Combine(_configFolder, entry.Name), true);
-
-                                //reload config
-                                _log.LoadConfig();
-                            }
-
-                            if (logs)
-                            {
-                                if (deleteExistingFiles)
-                                {
-                                    //delete existing log files
-                                    string[] logFiles = Directory.GetFiles(_log.LogFolderAbsolutePath, "*.log", SearchOption.TopDirectoryOnly);
-                                    foreach (string logFile in logFiles)
-                                    {
-                                        File.Delete(logFile);
-                                    }
-                                }
-
-                                //extract log files from backup
-                                foreach (ZipArchiveEntry entry in backupZip.Entries)
-                                {
-                                    if (entry.FullName.StartsWith("logs/"))
-                                        entry.ExtractToFile(Path.Combine(_log.LogFolderAbsolutePath, entry.Name), true);
-                                }
-                            }
-                        }
-                        finally
-                        {
-                            if (logSettings || logs)
-                            {
-                                //start logging
-                                if (_log.EnableLogging)
-                                    _log.StartLogging();
-                            }
-                        }
-
-                        if (blockLists)
-                        {
-                            if (deleteExistingFiles)
-                            {
-                                //delete existing block list files
-                                string[] blockListFiles = Directory.GetFiles(Path.Combine(_configFolder, "blocklists"), "*", SearchOption.TopDirectoryOnly);
-                                foreach (string blockListFile in blockListFiles)
-                                {
-                                    File.Delete(blockListFile);
-                                }
-                            }
-
-                            //extract block list files from backup
-                            foreach (ZipArchiveEntry entry in backupZip.Entries)
-                            {
-                                if (entry.FullName.StartsWith("blocklists/"))
-                                    entry.ExtractToFile(Path.Combine(_configFolder, "blocklists", entry.Name), true);
-                            }
-                        }
-
-                        if (scopes)
-                        {
-                            //stop dhcp server
-                            _dhcpServer.Stop();
-
-                            try
-                            {
-                                if (deleteExistingFiles)
-                                {
-                                    //delete existing scope files
-                                    string[] scopeFiles = Directory.GetFiles(Path.Combine(_configFolder, "scopes"), "*.scope", SearchOption.TopDirectoryOnly);
-                                    foreach (string scopeFile in scopeFiles)
-                                    {
-                                        File.Delete(scopeFile);
-                                    }
-                                }
-
-                                //extract scope files from backup
-                                foreach (ZipArchiveEntry entry in backupZip.Entries)
-                                {
-                                    if (entry.FullName.StartsWith("scopes/"))
-                                        entry.ExtractToFile(Path.Combine(_configFolder, "scopes", entry.Name), true);
-                                }
-                            }
-                            finally
-                            {
-                                //start dhcp server
-                                _dhcpServer.Start();
-                            }
-                        }
-
-                        if (apps)
-                        {
-                            //unload apps
-                            _dnsServer.DnsApplicationManager.UnloadAllApplications();
-
-                            if (deleteExistingFiles)
-                            {
-                                //delete existing apps
-                                string appFolder = Path.Combine(_configFolder, "apps");
-                                if (Directory.Exists(appFolder))
-                                    Directory.Delete(appFolder, true);
-
-                                //create apps folder
-                                Directory.CreateDirectory(appFolder);
-                            }
-
-                            //extract apps files from backup
-                            foreach (ZipArchiveEntry entry in backupZip.Entries)
-                            {
-                                if (entry.FullName.StartsWith("apps/"))
-                                {
-                                    string entryPath = entry.FullName;
-
-                                    if (Path.DirectorySeparatorChar != '/')
-                                        entryPath = entryPath.Replace('/', '\\');
-
-                                    string filePath = Path.Combine(_configFolder, entryPath);
-
-                                    Directory.CreateDirectory(Path.GetDirectoryName(filePath));
-
-                                    entry.ExtractToFile(filePath, true);
-                                }
-                            }
-
-                            //reload apps
-                            _dnsServer.DnsApplicationManager.LoadAllApplications();
-                        }
-
-                        if (stats)
-                        {
-                            if (deleteExistingFiles)
-                            {
-                                //delete existing stats files
-                                string[] hourlyStatsFiles = Directory.GetFiles(Path.Combine(_configFolder, "stats"), "*.stat", SearchOption.TopDirectoryOnly);
-                                foreach (string hourlyStatsFile in hourlyStatsFiles)
-                                {
-                                    File.Delete(hourlyStatsFile);
-                                }
-
-                                string[] dailyStatsFiles = Directory.GetFiles(Path.Combine(_configFolder, "stats"), "*.dstat", SearchOption.TopDirectoryOnly);
-                                foreach (string dailyStatsFile in dailyStatsFiles)
-                                {
-                                    File.Delete(dailyStatsFile);
-                                }
-                            }
-
-                            //extract stats files from backup
-                            foreach (ZipArchiveEntry entry in backupZip.Entries)
-                            {
-                                if (entry.FullName.StartsWith("stats/"))
-                                    entry.ExtractToFile(Path.Combine(_configFolder, "stats", entry.Name), true);
-                            }
-
-                            //reload stats
-                            _dnsServer.StatsManager.ReloadStats();
-                        }
-
-                        if (zones)
-                        {
-                            if (deleteExistingFiles)
-                            {
-                                //delete existing zone files
-                                string[] zoneFiles = Directory.GetFiles(Path.Combine(_configFolder, "zones"), "*.zone", SearchOption.TopDirectoryOnly);
-                                foreach (string zoneFile in zoneFiles)
-                                {
-                                    File.Delete(zoneFile);
-                                }
-                            }
-
-                            //extract zone files from backup
-                            foreach (ZipArchiveEntry entry in backupZip.Entries)
-                            {
-                                if (entry.FullName.StartsWith("zones/"))
-                                    entry.ExtractToFile(Path.Combine(_configFolder, "zones", entry.Name), true);
-                            }
-
-                            //reload zones
-                            _dnsServer.AuthZoneManager.LoadAllZoneFiles();
-                        }
-
-                        if (allowedZones)
-                        {
-                            ZipArchiveEntry entry = backupZip.GetEntry("allowed.config");
-                            if (entry == null)
-                            {
-                                string fileName = Path.Combine(_configFolder, "allowed.config");
-                                if (File.Exists(fileName))
-                                    File.Delete(fileName);
-                            }
-                            else
-                            {
-                                entry.ExtractToFile(Path.Combine(_configFolder, entry.Name), true);
-                            }
-
-                            //reload
-                            _dnsServer.AllowedZoneManager.LoadAllowedZoneFile();
-                        }
-
-                        if (blockedZones)
-                        {
-                            ZipArchiveEntry entry = backupZip.GetEntry("blocked.config");
-                            if (entry == null)
-                            {
-                                string fileName = Path.Combine(_configFolder, "allowed.config");
-                                if (File.Exists(fileName))
-                                    File.Delete(fileName);
-                            }
-                            else
-                            {
-                                entry.ExtractToFile(Path.Combine(_configFolder, entry.Name), true);
-                            }
-
-                            //reload
-                            _dnsServer.BlockedZoneManager.LoadBlockedZoneFile();
-                        }
-
-                        if (dnsSettings)
-                        {
-                            ZipArchiveEntry entry = backupZip.GetEntry("dns.config");
-                            if (entry != null)
-                                entry.ExtractToFile(Path.Combine(_configFolder, entry.Name), true);
-
-                            //reload settings and block list zone
-                            LoadConfigFile();
-                            _dnsServer.BlockListZoneManager.LoadBlockLists();
-                        }
-
-                        _log.Write(GetRequestRemoteEndPoint(request), "[" + GetSession(request).Username + "] Settings backup zip file was restored.");
-                    }
-                }
-            }
-            finally
-            {
-                try
-                {
-                    File.Delete(tmpFile);
-                }
-                catch (Exception ex)
-                {
-                    _log.Write(ex);
-                }
-            }
-
-            if (dnsSettings)
-                RestartService(true, true);
-
-            GetDnsSettings(jsonWriter);
-        }
-
-        private void ForceUpdateBlockLists(HttpListenerRequest request)
-        {
-            if (ForceUpdateBlockLists())
-                _log.Write(GetRequestRemoteEndPoint(request), "[" + GetSession(request).Username + "] Block list update was triggered.");
-        }
-
-        private void TemporaryDisableBlocking(HttpListenerRequest request, JsonTextWriter jsonWriter)
-        {
-            string strMinutes = request.QueryString["minutes"];
-            if (string.IsNullOrEmpty(strMinutes))
-                throw new DnsWebServiceException("Parameter 'minutes' missing.");
-
-            int minutes = int.Parse(strMinutes);
-
-            Timer temporaryDisableBlockingTimer = _temporaryDisableBlockingTimer;
-            if (temporaryDisableBlockingTimer is not null)
-                temporaryDisableBlockingTimer.Dispose();
-
-            Timer newTemporaryDisableBlockingTimer = new Timer(delegate (object state)
-            {
-                try
-                {
-                    _dnsServer.EnableBlocking = true;
-                    _log.Write(GetRequestRemoteEndPoint(request), "[" + GetSession(request).Username + "] Blocking was enabled after " + minutes + " minute(s) being temporarily disabled.");
-                }
-                catch (Exception ex)
-                {
-                    _log.Write(ex);
-                }
             });
+        }
 
-            Timer originalTimer = Interlocked.CompareExchange(ref _temporaryDisableBlockingTimer, newTemporaryDisableBlockingTimer, temporaryDisableBlockingTimer);
-            if (ReferenceEquals(originalTimer, temporaryDisableBlockingTimer))
+        private static string GetAuthorizationToken(HttpRequest request)
+        {
+            StringValues authorization = request.Headers.Authorization;
+            string token = null;
+
+            foreach (string entry in authorization)
             {
-                newTemporaryDisableBlockingTimer.Change(minutes * 60 * 1000, Timeout.Infinite);
-                _dnsServer.EnableBlocking = false;
-                _temporaryDisableBlockingTill = DateTime.UtcNow.AddMinutes(minutes);
+                if (entry.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+                {
+                    token = entry.Substring(7).Trim();
+                    break;
+                }
+            }
 
-                _log.Write(GetRequestRemoteEndPoint(request), "[" + GetSession(request).Username + "] Blocking was temporarily disabled for " + minutes + " minute(s).");
+            if (token is null)
+                token = request.QueryOrForm("token");
+
+            if (string.IsNullOrEmpty(token))
+                return null;
+
+            return token;
+        }
+
+        private bool TryValidateSession(HttpContext context, out UserSession session)
+        {
+            HttpRequest request = context.Request;
+
+            session = _authManager.GetSession(GetAuthorizationToken(request));
+            if ((session is null) || session.User.Disabled)
+                return false;
+
+            if (session.Type == UserSessionType.SingleUse)
+            {
+                //delete single use session immediately and continue
+                _authManager.DeleteSession(session.Token);
             }
             else
             {
-                newTemporaryDisableBlockingTimer.Dispose();
+                if (session.HasExpired())
+                {
+                    _authManager.DeleteSession(session.Token);
+                    _authManager.SaveConfigFile();
+                    return false;
+                }
+
+                IPEndPoint remoteEP = GetRemoteEndPoint(context);
+
+                session.UpdateLastSeen(remoteEP.Address, request.Headers.UserAgent);
+                _authManager.LazySaveConfigFile(); //lazy save last seen info
             }
 
-            jsonWriter.WritePropertyName("temporaryDisableBlockingTill");
-            jsonWriter.WriteValue(_temporaryDisableBlockingTill);
+            context.Items["session"] = session;
+
+            return true;
         }
 
-        #endregion
-
-        #region dns client api
-
-        private async Task ResolveQueryAsync(HttpListenerRequest request, JsonTextWriter jsonWriter)
+        private User GetSessionUser(HttpContext context, bool standardOnly = false)
         {
-            string server = request.QueryString["server"];
-            if (string.IsNullOrEmpty(server))
-                throw new DnsWebServiceException("Parameter 'server' missing.");
+            UserSession session = context.GetCurrentSession();
 
-            string domain = request.QueryString["domain"];
-            if (string.IsNullOrEmpty(domain))
-                throw new DnsWebServiceException("Parameter 'domain' missing.");
-
-            domain = domain.Trim(new char[] { '\t', ' ', '.' });
-
-            string strType = request.QueryString["type"];
-            if (string.IsNullOrEmpty(strType))
-                throw new DnsWebServiceException("Parameter 'type' missing.");
-
-            DnsResourceRecordType type = Enum.Parse<DnsResourceRecordType>(strType, true);
-
-            string strProtocol = request.QueryString["protocol"];
-            if (string.IsNullOrEmpty(strProtocol))
-                strProtocol = "Udp";
-
-            bool dnssecValidation = false;
-            string strDnssecValidation = request.QueryString["dnssec"];
-            if (!string.IsNullOrEmpty(strDnssecValidation))
-                dnssecValidation = bool.Parse(strDnssecValidation);
-
-            bool importResponse = false;
-            string strImport = request.QueryString["import"];
-            if (!string.IsNullOrEmpty(strImport))
-                importResponse = bool.Parse(strImport);
-
-            NetProxy proxy = _dnsServer.Proxy;
-            bool preferIPv6 = _dnsServer.PreferIPv6;
-            ushort udpPayloadSize = _dnsServer.UdpPayloadSize;
-            bool randomizeName = false;
-            bool qnameMinimization = _dnsServer.QnameMinimization;
-            DnsTransportProtocol protocol = Enum.Parse<DnsTransportProtocol>(strProtocol, true);
-            const int RETRIES = 1;
-            const int TIMEOUT = 10000;
-
-            DnsDatagram dnsResponse;
-            string dnssecErrorMessage = null;
-
-            if (server.Equals("recursive-resolver", StringComparison.OrdinalIgnoreCase))
+            if ((session.Type == UserSessionType.ClusterApiToken) && _clusterManager.ClusterInitialized)
             {
-                if (type == DnsResourceRecordType.AXFR)
-                    throw new DnsServerException("Cannot do zone transfer (AXFR) for 'recursive-resolver'.");
+                //proxy call from cluster node 
+                string actingUsername = context.Request.GetQueryOrForm("actingUser", null);
+                if (actingUsername is null)
+                    return session.User;
 
-                DnsQuestionRecord question;
+                User actingUser = _authManager.GetUser(actingUsername);
+                if (actingUser is null)
+                    throw new DnsWebServiceException("No such user exists: " + actingUsername);
 
-                if ((type == DnsResourceRecordType.PTR) && IPAddress.TryParse(domain, out IPAddress address))
-                    question = new DnsQuestionRecord(address, DnsClass.IN);
-                else
-                    question = new DnsQuestionRecord(domain, type, DnsClass.IN);
-
-                DnsCache dnsCache = new DnsCache();
-                dnsCache.MinimumRecordTtl = 0;
-                dnsCache.MaximumRecordTtl = 7 * 24 * 60 * 60;
-
-                try
-                {
-                    dnsResponse = await DnsClient.RecursiveResolveAsync(question, dnsCache, proxy, preferIPv6, udpPayloadSize, randomizeName, qnameMinimization, false, dnssecValidation, RETRIES, TIMEOUT);
-                }
-                catch (DnsClientResponseDnssecValidationException ex)
-                {
-                    dnsResponse = ex.Response;
-                    dnssecErrorMessage = ex.Message;
-                    importResponse = false;
-                }
+                return actingUser;
             }
             else
             {
-                if ((type == DnsResourceRecordType.AXFR) && (protocol == DnsTransportProtocol.Udp))
-                    protocol = DnsTransportProtocol.Tcp;
+                if (standardOnly && (session.Type != UserSessionType.Standard))
+                    throw new DnsWebServiceException("Access was denied.");
 
-                NameServerAddress nameServer;
-
-                if (server.Equals("this-server", StringComparison.OrdinalIgnoreCase))
-                {
-                    switch (protocol)
-                    {
-                        case DnsTransportProtocol.Udp:
-                            nameServer = _dnsServer.ThisServer;
-                            break;
-
-                        case DnsTransportProtocol.Tcp:
-                            nameServer = _dnsServer.ThisServer.ChangeProtocol(DnsTransportProtocol.Tcp);
-                            break;
-
-                        case DnsTransportProtocol.Tls:
-                            throw new DnsServerException("Cannot use DNS-over-TLS protocol for 'this-server'. Please use the TLS certificate domain name as the server.");
-
-                        case DnsTransportProtocol.Https:
-                            throw new DnsServerException("Cannot use DNS-over-HTTPS protocol for 'this-server'. Please use the TLS certificate domain name with a url as the server.");
-
-                        case DnsTransportProtocol.HttpsJson:
-                            throw new DnsServerException("Cannot use DNS-over-HTTPS (JSON) protocol for 'this-server'. Please use the TLS certificate domain name with a url as the server.");
-
-                        default:
-                            throw new InvalidOperationException();
-                    }
-
-                    proxy = null; //no proxy required for this server
-                }
-                else
-                {
-                    nameServer = new NameServerAddress(server);
-
-                    if (nameServer.Protocol != protocol)
-                        nameServer = nameServer.ChangeProtocol(protocol);
-
-                    if (nameServer.IsIPEndPointStale)
-                    {
-                        if (proxy is null)
-                            await nameServer.ResolveIPAddressAsync(_dnsServer, _dnsServer.PreferIPv6);
-                    }
-                    else if (protocol != DnsTransportProtocol.Tls)
-                    {
-                        try
-                        {
-                            await nameServer.ResolveDomainNameAsync(_dnsServer);
-                        }
-                        catch
-                        { }
-                    }
-                }
-
-                DnsClient dnsClient = new DnsClient(nameServer);
-
-                dnsClient.Proxy = proxy;
-                dnsClient.PreferIPv6 = preferIPv6;
-                dnsClient.RandomizeName = randomizeName;
-                dnsClient.Retries = RETRIES;
-                dnsClient.Timeout = TIMEOUT;
-                dnsClient.UdpPayloadSize = udpPayloadSize;
-                dnsClient.DnssecValidation = dnssecValidation;
-
-                if (dnssecValidation)
-                {
-                    //load trust anchors into dns client if domain is locally hosted
-                    _dnsServer.AuthZoneManager.LoadTrustAnchorsTo(dnsClient, domain, type);
-                }
-
-                try
-                {
-                    dnsResponse = await dnsClient.ResolveAsync(domain, type);
-                }
-                catch (DnsClientResponseDnssecValidationException ex)
-                {
-                    dnsResponse = ex.Response;
-                    dnssecErrorMessage = ex.Message;
-                    importResponse = false;
-                }
-
-                if (type == DnsResourceRecordType.AXFR)
-                    dnsResponse = dnsResponse.Join();
-            }
-
-            if (importResponse)
-            {
-                AuthZoneInfo zoneInfo = _dnsServer.AuthZoneManager.FindAuthZoneInfo(domain);
-                if ((zoneInfo is null) || ((zoneInfo.Type == AuthZoneType.Secondary) && !zoneInfo.Name.Equals(domain, StringComparison.OrdinalIgnoreCase)))
-                {
-                    zoneInfo = _dnsServer.AuthZoneManager.CreatePrimaryZone(domain, _dnsServer.ServerDomain, false);
-                    if (zoneInfo is null)
-                        throw new DnsServerException("Cannot import records: failed to create primary zone.");
-                }
-                else
-                {
-                    switch (zoneInfo.Type)
-                    {
-                        case AuthZoneType.Primary:
-                            break;
-
-                        case AuthZoneType.Forwarder:
-                            if (type == DnsResourceRecordType.AXFR)
-                                throw new DnsServerException("Cannot import records via zone transfer: import zone must be of primary type.");
-
-                            break;
-
-                        default:
-                            throw new DnsServerException("Cannot import records: import zone must be of primary or forwarder type.");
-                    }
-                }
-
-                if (type == DnsResourceRecordType.AXFR)
-                {
-                    _dnsServer.AuthZoneManager.SyncZoneTransferRecords(zoneInfo.Name, dnsResponse.Answer);
-                }
-                else
-                {
-                    List<DnsResourceRecord> importRecords = new List<DnsResourceRecord>(dnsResponse.Answer.Count + dnsResponse.Authority.Count);
-
-                    foreach (DnsResourceRecord record in dnsResponse.Answer)
-                    {
-                        if (record.Name.Equals(zoneInfo.Name, StringComparison.OrdinalIgnoreCase) || record.Name.EndsWith("." + zoneInfo.Name, StringComparison.OrdinalIgnoreCase) || (zoneInfo.Name.Length == 0))
-                        {
-                            record.RemoveExpiry();
-                            importRecords.Add(record);
-
-                            if (record.Type == DnsResourceRecordType.NS)
-                                record.SyncGlueRecords(dnsResponse.Additional);
-                        }
-                    }
-
-                    foreach (DnsResourceRecord record in dnsResponse.Authority)
-                    {
-                        if (record.Name.Equals(zoneInfo.Name, StringComparison.OrdinalIgnoreCase) || record.Name.EndsWith("." + zoneInfo.Name, StringComparison.OrdinalIgnoreCase) || (zoneInfo.Name.Length == 0))
-                        {
-                            record.RemoveExpiry();
-                            importRecords.Add(record);
-
-                            if (record.Type == DnsResourceRecordType.NS)
-                                record.SyncGlueRecords(dnsResponse.Additional);
-                        }
-                    }
-
-                    _dnsServer.AuthZoneManager.ImportRecords(zoneInfo.Name, importRecords);
-                }
-
-                _log.Write(GetRequestRemoteEndPoint(request), "[" + GetSession(request).Username + "] DNS Client imported record(s) for authoritative zone {server: " + server + "; zone: " + zoneInfo.Name + "; type: " + type + ";}");
-
-                _dnsServer.AuthZoneManager.SaveZoneFile(zoneInfo.Name);
-            }
-
-            if (dnssecErrorMessage is not null)
-            {
-                jsonWriter.WritePropertyName("warningMessage");
-                jsonWriter.WriteValue(dnssecErrorMessage);
-            }
-
-            jsonWriter.WritePropertyName("result");
-            jsonWriter.WriteRawValue(JsonConvert.SerializeObject(dnsResponse, new StringEnumConverter()));
-        }
-
-        #endregion
-
-        #region auth
-
-        private void SetCredentials(string username, string password)
-        {
-            username = username.ToLower();
-            string passwordHash = GetPasswordHash(username, password);
-
-            _credentials[username] = passwordHash;
-        }
-
-        private void LoadCredentials(string username, string passwordHash)
-        {
-            username = username.ToLower();
-
-            _credentials[username] = passwordHash;
-        }
-
-        private static string GetPasswordHash(string username, string password)
-        {
-            using (HMAC hmac = new HMACSHA256(Encoding.UTF8.GetBytes(password)))
-            {
-                return Convert.ToHexString(hmac.ComputeHash(Encoding.UTF8.GetBytes(username))).ToLower();
-            }
-        }
-
-        #endregion
-
-        #region block list
-
-        private bool ForceUpdateBlockLists()
-        {
-            if ((_dnsServer.BlockListZoneManager.AllowListUrls.Count + _dnsServer.BlockListZoneManager.BlockListUrls.Count) > 0)
-            {
-                _blockListLastUpdatedOn = new DateTime();
-
-                StopBlockListUpdateTimer();
-                StartBlockListUpdateTimer();
-
-                return true;
-            }
-
-            return false;
-        }
-
-        private void StartBlockListUpdateTimer()
-        {
-            if (_blockListUpdateTimer == null)
-            {
-                _blockListUpdateTimer = new Timer(async delegate (object state)
-                {
-                    try
-                    {
-                        if (DateTime.UtcNow > _blockListLastUpdatedOn.AddHours(_blockListUpdateIntervalHours))
-                        {
-                            if (await _dnsServer.BlockListZoneManager.UpdateBlockListsAsync())
-                            {
-                                //block lists were updated
-                                //save last updated on time
-                                _blockListLastUpdatedOn = DateTime.UtcNow;
-                                SaveConfigFile();
-                            }
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        _log.Write("DNS Server encountered an error while updating block lists.\r\n" + ex.ToString());
-                    }
-
-                }, null, BLOCK_LIST_UPDATE_TIMER_INITIAL_INTERVAL, BLOCK_LIST_UPDATE_TIMER_PERIODIC_INTERVAL);
-            }
-        }
-
-        private void StopBlockListUpdateTimer()
-        {
-            if (_blockListUpdateTimer != null)
-            {
-                _blockListUpdateTimer.Dispose();
-                _blockListUpdateTimer = null;
+                return session.User;
             }
         }
 
@@ -3287,47 +2656,38 @@ namespace DnsServerCore
 
         private void StartTlsCertificateUpdateTimer()
         {
-            if (_tlsCertificateUpdateTimer == null)
+            if (_tlsCertificateUpdateTimer is null)
             {
                 _tlsCertificateUpdateTimer = new Timer(delegate (object state)
                 {
                     if (!string.IsNullOrEmpty(_webServiceTlsCertificatePath))
                     {
+                        string webServiceTlsCertificatePath = _log.ConvertToAbsolutePath(_webServiceTlsCertificatePath);
+
                         try
                         {
-                            FileInfo fileInfo = new FileInfo(_webServiceTlsCertificatePath);
+                            FileInfo fileInfo = new FileInfo(webServiceTlsCertificatePath);
 
-                            if (fileInfo.Exists && (fileInfo.LastWriteTimeUtc != _webServiceTlsCertificateLastModifiedOn))
-                                LoadWebServiceTlsCertificate(_webServiceTlsCertificatePath, _webServiceTlsCertificatePassword);
+                            if (fileInfo.Exists && (fileInfo.LastWriteTimeUtc != _webServiceCertificateLastModifiedOn))
+                            {
+                                LoadWebServiceTlsCertificate(webServiceTlsCertificatePath, _webServiceTlsCertificatePassword);
+
+                                if (_clusterManager.ClusterInitialized)
+                                    _clusterManager.UpdateSelfNodeUrlAndCertificate();
+                            }
                         }
                         catch (Exception ex)
                         {
-                            _log.Write("DNS Server encountered an error while updating Web Service TLS Certificate: " + _webServiceTlsCertificatePath + "\r\n" + ex.ToString());
+                            _log.Write("DNS Server encountered an error while updating Web Service TLS Certificate: " + webServiceTlsCertificatePath, ex);
                         }
                     }
-
-                    if (!string.IsNullOrEmpty(_dnsTlsCertificatePath))
-                    {
-                        try
-                        {
-                            FileInfo fileInfo = new FileInfo(_dnsTlsCertificatePath);
-
-                            if (fileInfo.Exists && (fileInfo.LastWriteTimeUtc != _dnsTlsCertificateLastModifiedOn))
-                                LoadDnsTlsCertificate(_dnsTlsCertificatePath, _dnsTlsCertificatePassword);
-                        }
-                        catch (Exception ex)
-                        {
-                            _log.Write("DNS Server encountered an error while updating DNS Server TLS Certificate: " + _dnsTlsCertificatePath + "\r\n" + ex.ToString());
-                        }
-                    }
-
                 }, null, TLS_CERTIFICATE_UPDATE_TIMER_INITIAL_INTERVAL, TLS_CERTIFICATE_UPDATE_TIMER_INTERVAL);
             }
         }
 
         private void StopTlsCertificateUpdateTimer()
         {
-            if (_tlsCertificateUpdateTimer != null)
+            if (_tlsCertificateUpdateTimer is not null)
             {
                 _tlsCertificateUpdateTimer.Dispose();
                 _tlsCertificateUpdateTimer = null;
@@ -3341,1222 +2701,228 @@ namespace DnsServerCore
             if (!fileInfo.Exists)
                 throw new ArgumentException("Web Service TLS certificate file does not exists: " + tlsCertificatePath);
 
-            if (Path.GetExtension(tlsCertificatePath) != ".pfx")
-                throw new ArgumentException("Web Service TLS certificate file must be PKCS #12 formatted with .pfx extension: " + tlsCertificatePath);
+            switch (Path.GetExtension(tlsCertificatePath).ToLowerInvariant())
+            {
+                case ".pfx":
+                case ".p12":
+                    break;
 
-            X509Certificate2 certificate = new X509Certificate2(tlsCertificatePath, tlsCertificatePassword);
+                default:
+                    throw new ArgumentException("Web Service TLS certificate file must be PKCS #12 formatted with .pfx or .p12 extension: " + tlsCertificatePath);
+            }
 
-            _webServiceTlsCertificate = certificate;
-            _webServiceTlsCertificateLastModifiedOn = fileInfo.LastWriteTimeUtc;
+            X509Certificate2Collection certificateCollection = X509CertificateLoader.LoadPkcs12CollectionFromFile(tlsCertificatePath, tlsCertificatePassword, X509KeyStorageFlags.PersistKeySet);
+            X509Certificate2 serverCertificate = null;
+
+            foreach (X509Certificate2 certificate in certificateCollection)
+            {
+                if (certificate.HasPrivateKey)
+                {
+                    serverCertificate = certificate;
+                    break;
+                }
+            }
+
+            if (serverCertificate is null)
+                throw new ArgumentException("Web Service TLS certificate file must contain a certificate with private key.");
+
+            List<SslApplicationProtocol> applicationProtocols = new List<SslApplicationProtocol>();
+
+            if (_webServiceEnableHttp3)
+                applicationProtocols.Add(new SslApplicationProtocol("h3"));
+
+            if (IsHttp2Supported())
+                applicationProtocols.Add(new SslApplicationProtocol("h2"));
+
+            applicationProtocols.Add(new SslApplicationProtocol("http/1.1"));
+
+            _webServiceSslServerAuthenticationOptions = new SslServerAuthenticationOptions
+            {
+                ApplicationProtocols = applicationProtocols,
+                ServerCertificateContext = SslStreamCertificateContext.Create(serverCertificate, certificateCollection, false)
+            };
+
+            _webServiceCertificateLastModifiedOn = fileInfo.LastWriteTimeUtc;
 
             _log.Write("Web Service TLS certificate was loaded: " + tlsCertificatePath);
         }
 
-        private void LoadDnsTlsCertificate(string tlsCertificatePath, string tlsCertificatePassword)
+        private void RemoveWebServiceTlsCertificate()
         {
-            FileInfo fileInfo = new FileInfo(tlsCertificatePath);
+            _webServiceSslServerAuthenticationOptions = null;
 
-            if (!fileInfo.Exists)
-                throw new ArgumentException("DNS Server TLS certificate file does not exists: " + tlsCertificatePath);
+            _webServiceTlsCertificatePath = null;
+            _webServiceTlsCertificatePassword = null;
 
-            if (Path.GetExtension(tlsCertificatePath) != ".pfx")
-                throw new ArgumentException("DNS Server TLS certificate file must be PKCS #12 formatted with .pfx extension: " + tlsCertificatePath);
-
-            X509Certificate2 certificate = new X509Certificate2(tlsCertificatePath, tlsCertificatePassword);
-
-            _dnsServer.Certificate = certificate;
-            _dnsTlsCertificateLastModifiedOn = fileInfo.LastWriteTimeUtc;
-
-            _log.Write("DNS Server TLS certificate was loaded: " + tlsCertificatePath);
+            StopTlsCertificateUpdateTimer();
         }
 
-        #endregion
-
-        #region config
-
-        private void LoadConfigFile()
+        public void SetWebServiceTlsCertificate(string webServiceTlsCertificatePath, string webServiceTlsCertificatePassword)
         {
-            string configFile = Path.Combine(_configFolder, "dns.config");
+            if (string.IsNullOrWhiteSpace(webServiceTlsCertificatePath))
+                throw new ArgumentException("Web service TLS certificate path cannot be null or empty.", nameof(webServiceTlsCertificatePath));
 
-            try
+            if (webServiceTlsCertificatePath.Length > 255)
+                throw new ArgumentException("Web service TLS certificate path length cannot exceed 255 characters.", nameof(webServiceTlsCertificatePath));
+
+            if (webServiceTlsCertificatePassword?.Length > 255)
+                throw new ArgumentException("Web service TLS certificate password length cannot exceed 255 characters.", nameof(webServiceTlsCertificatePassword));
+
+            webServiceTlsCertificatePath = _log.ConvertToAbsolutePath(webServiceTlsCertificatePath);
+
+            LoadWebServiceTlsCertificate(webServiceTlsCertificatePath, webServiceTlsCertificatePassword);
+
+            _webServiceTlsCertificatePath = _log.ConvertToRelativePath(webServiceTlsCertificatePath);
+            _webServiceTlsCertificatePassword = webServiceTlsCertificatePassword;
+
+            StartTlsCertificateUpdateTimer();
+        }
+
+        private void CheckAndLoadSelfSignedCertificate(bool forceGenerateNew, bool throwException)
+        {
+            string selfSignedCertificateFilePath = Path.Combine(_configFolder, "self-signed-cert.pfx");
+
+            if (_webServiceUseSelfSignedTlsCertificate)
             {
-                bool passwordResetOption = false;
+                string oldSelfSignedCertificateFilePath = Path.Combine(_configFolder, "cert.pfx");
 
-                if (!File.Exists(configFile))
+                if (!oldSelfSignedCertificateFilePath.Equals(_log.ConvertToAbsolutePath(_webServiceTlsCertificatePath), Environment.OSVersion.Platform == PlatformID.Win32NT ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal) && File.Exists(oldSelfSignedCertificateFilePath) && !File.Exists(selfSignedCertificateFilePath))
+                    File.Move(oldSelfSignedCertificateFilePath, selfSignedCertificateFilePath);
+
+                if (forceGenerateNew || !File.Exists(selfSignedCertificateFilePath))
                 {
-                    string passwordResetConfigFile = Path.Combine(_configFolder, "reset.config");
+                    RSA rsa = RSA.Create(2048);
+                    CertificateRequest req = new CertificateRequest("cn=" + _dnsServer.ServerDomain, rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
 
-                    if (File.Exists(passwordResetConfigFile))
+                    SubjectAlternativeNameBuilder san = new SubjectAlternativeNameBuilder();
+                    bool sanAdded = false;
+
+                    foreach (IPAddress localAddress in _webServiceLocalAddresses)
                     {
-                        passwordResetOption = true;
-                        configFile = passwordResetConfigFile;
+                        if (localAddress.Equals(IPAddress.IPv6Any) || localAddress.Equals(IPAddress.Any))
+                            continue;
+
+                        san.AddIpAddress(localAddress);
+                        sanAdded = true;
                     }
+
+                    if (sanAdded)
+                        req.CertificateExtensions.Add(san.Build());
+
+                    X509Certificate2 cert = req.CreateSelfSigned(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddYears(5));
+
+                    File.WriteAllBytes(selfSignedCertificateFilePath, cert.Export(X509ContentType.Pkcs12, null as string));
                 }
 
-                byte version;
-
-                using (FileStream fS = new FileStream(configFile, FileMode.Open, FileAccess.Read))
-                {
-                    BinaryReader bR = new BinaryReader(fS);
-
-                    if (Encoding.ASCII.GetString(bR.ReadBytes(2)) != "DS") //format
-                        throw new InvalidDataException("DnsServer config file format is invalid.");
-
-                    version = bR.ReadByte();
-                    switch (version)
-                    {
-                        case 2:
-                        case 3:
-                        case 4:
-                        case 5:
-                        case 6:
-                        case 7:
-                        case 8:
-                        case 9:
-                        case 10:
-                        case 11:
-                        case 12:
-                        case 13:
-                        case 14:
-                        case 15:
-                        case 16:
-                        case 17:
-                        case 18:
-                        case 19:
-                        case 20:
-                        case 21:
-                        case 22:
-                        case 23:
-                        case 24:
-                        case 25:
-                        case 26:
-                        case 27:
-                            _dnsServer.ServerDomain = bR.ReadShortString();
-                            _webServiceHttpPort = bR.ReadInt32();
-
-                            if (version >= 13)
-                            {
-                                {
-                                    int count = bR.ReadByte();
-                                    if (count > 0)
-                                    {
-                                        IPAddress[] localAddresses = new IPAddress[count];
-
-                                        for (int i = 0; i < count; i++)
-                                            localAddresses[i] = IPAddressExtension.Parse(bR);
-
-                                        _webServiceLocalAddresses = localAddresses;
-                                    }
-                                }
-
-                                _webServiceTlsPort = bR.ReadInt32();
-                                _webServiceEnableTls = bR.ReadBoolean();
-                                _webServiceHttpToTlsRedirect = bR.ReadBoolean();
-                                _webServiceTlsCertificatePath = bR.ReadShortString();
-                                _webServiceTlsCertificatePassword = bR.ReadShortString();
-
-                                if (_webServiceTlsCertificatePath.Length == 0)
-                                    _webServiceTlsCertificatePath = null;
-
-                                if (_webServiceTlsCertificatePath != null)
-                                {
-                                    try
-                                    {
-                                        LoadWebServiceTlsCertificate(_webServiceTlsCertificatePath, _webServiceTlsCertificatePassword);
-                                    }
-                                    catch (Exception ex)
-                                    {
-                                        _log.Write("DNS Server encountered an error while loading Web Service TLS certificate: " + _webServiceTlsCertificatePath + "\r\n" + ex.ToString());
-                                    }
-
-                                    StartTlsCertificateUpdateTimer();
-                                }
-                            }
-                            else
-                            {
-                                _webServiceLocalAddresses = new IPAddress[] { IPAddress.Any, IPAddress.IPv6Any };
-
-                                _webServiceTlsPort = 53443;
-                                _webServiceEnableTls = false;
-                                _webServiceHttpToTlsRedirect = false;
-                                _webServiceTlsCertificatePath = string.Empty;
-                                _webServiceTlsCertificatePassword = string.Empty;
-                            }
-
-                            _dnsServer.PreferIPv6 = bR.ReadBoolean();
-
-                            if (bR.ReadBoolean()) //logQueries
-                                _dnsServer.QueryLogManager = _log;
-
-                            if (version >= 14)
-                                _dnsServer.StatsManager.MaxStatFileDays = bR.ReadInt32();
-                            else
-                                _dnsServer.StatsManager.MaxStatFileDays = 0;
-
-                            if (version >= 17)
-                            {
-                                _dnsServer.Recursion = (DnsServerRecursion)bR.ReadByte();
-
-                                {
-                                    int count = bR.ReadByte();
-                                    if (count > 0)
-                                    {
-                                        NetworkAddress[] networks = new NetworkAddress[count];
-
-                                        for (int i = 0; i < count; i++)
-                                            networks[i] = NetworkAddress.Parse(bR);
-
-                                        _dnsServer.RecursionDeniedNetworks = networks;
-                                    }
-                                }
-
-
-                                {
-                                    int count = bR.ReadByte();
-                                    if (count > 0)
-                                    {
-                                        NetworkAddress[] networks = new NetworkAddress[count];
-
-                                        for (int i = 0; i < count; i++)
-                                            networks[i] = NetworkAddress.Parse(bR);
-
-                                        _dnsServer.RecursionAllowedNetworks = networks;
-                                    }
-                                }
-                            }
-                            else
-                            {
-                                bool allowRecursion = bR.ReadBoolean();
-                                bool allowRecursionOnlyForPrivateNetworks;
-
-                                if (version >= 4)
-                                    allowRecursionOnlyForPrivateNetworks = bR.ReadBoolean();
-                                else
-                                    allowRecursionOnlyForPrivateNetworks = true; //default true for security reasons
-
-                                if (allowRecursion)
-                                {
-                                    if (allowRecursionOnlyForPrivateNetworks)
-                                        _dnsServer.Recursion = DnsServerRecursion.AllowOnlyForPrivateNetworks;
-                                    else
-                                        _dnsServer.Recursion = DnsServerRecursion.Allow;
-                                }
-                                else
-                                {
-                                    _dnsServer.Recursion = DnsServerRecursion.Deny;
-                                }
-                            }
-
-                            if (version >= 12)
-                                _dnsServer.RandomizeName = bR.ReadBoolean();
-                            else
-                                _dnsServer.RandomizeName = true; //default true to enable security feature
-
-                            if (version >= 15)
-                                _dnsServer.QnameMinimization = bR.ReadBoolean();
-                            else
-                                _dnsServer.QnameMinimization = true; //default true to enable privacy feature
-
-                            if (version >= 20)
-                            {
-                                _dnsServer.QpmLimitRequests = bR.ReadInt32();
-                                _dnsServer.QpmLimitErrors = bR.ReadInt32();
-                                _dnsServer.QpmLimitSampleMinutes = bR.ReadInt32();
-                                _dnsServer.QpmLimitIPv4PrefixLength = bR.ReadInt32();
-                                _dnsServer.QpmLimitIPv6PrefixLength = bR.ReadInt32();
-                            }
-                            else if (version >= 17)
-                            {
-                                _dnsServer.QpmLimitRequests = bR.ReadInt32();
-                                _dnsServer.QpmLimitSampleMinutes = bR.ReadInt32();
-                                _ = bR.ReadInt32(); //read obsolete value _dnsServer.QpmLimitSamplingIntervalInMinutes
-                            }
-                            else
-                            {
-                                _dnsServer.QpmLimitRequests = 0;
-                                _dnsServer.QpmLimitErrors = 0;
-                                _dnsServer.QpmLimitSampleMinutes = 1;
-                                _dnsServer.QpmLimitIPv4PrefixLength = 24;
-                                _dnsServer.QpmLimitIPv6PrefixLength = 56;
-                            }
-
-                            if (version >= 13)
-                            {
-                                _dnsServer.ServeStale = bR.ReadBoolean();
-                                _dnsServer.CacheZoneManager.ServeStaleTtl = bR.ReadUInt32();
-                            }
-                            else
-                            {
-                                _dnsServer.ServeStale = true;
-                                _dnsServer.CacheZoneManager.ServeStaleTtl = CacheZoneManager.SERVE_STALE_TTL;
-                            }
-
-                            if (version >= 9)
-                            {
-                                _dnsServer.CachePrefetchEligibility = bR.ReadInt32();
-                                _dnsServer.CachePrefetchTrigger = bR.ReadInt32();
-                                _dnsServer.CachePrefetchSampleIntervalInMinutes = bR.ReadInt32();
-                                _dnsServer.CachePrefetchSampleEligibilityHitsPerHour = bR.ReadInt32();
-                            }
-                            else
-                            {
-                                _dnsServer.CachePrefetchEligibility = 2;
-                                _dnsServer.CachePrefetchTrigger = 9;
-                                _dnsServer.CachePrefetchSampleIntervalInMinutes = 5;
-                                _dnsServer.CachePrefetchSampleEligibilityHitsPerHour = 30;
-                            }
-
-                            NetProxyType proxyType = (NetProxyType)bR.ReadByte();
-                            if (proxyType != NetProxyType.None)
-                            {
-                                string address = bR.ReadShortString();
-                                int port = bR.ReadInt32();
-                                NetworkCredential credential = null;
-
-                                if (bR.ReadBoolean()) //credential set
-                                    credential = new NetworkCredential(bR.ReadShortString(), bR.ReadShortString());
-
-                                _dnsServer.Proxy = NetProxy.CreateProxy(proxyType, address, port, credential);
-
-                                if (version >= 10)
-                                {
-                                    int count = bR.ReadByte();
-                                    List<NetProxyBypassItem> bypassList = new List<NetProxyBypassItem>(count);
-
-                                    for (int i = 0; i < count; i++)
-                                        bypassList.Add(new NetProxyBypassItem(bR.ReadShortString()));
-
-                                    _dnsServer.Proxy.BypassList = bypassList;
-                                }
-                                else
-                                {
-                                    _dnsServer.Proxy.BypassList = null;
-                                }
-                            }
-                            else
-                            {
-                                _dnsServer.Proxy = null;
-                            }
-
-                            {
-                                int count = bR.ReadByte();
-                                if (count > 0)
-                                {
-                                    NameServerAddress[] forwarders = new NameServerAddress[count];
-
-                                    for (int i = 0; i < count; i++)
-                                        forwarders[i] = new NameServerAddress(bR);
-
-                                    _dnsServer.Forwarders = forwarders;
-                                }
-                            }
-
-                            if (version <= 10)
-                            {
-                                DnsTransportProtocol forwarderProtocol = (DnsTransportProtocol)bR.ReadByte();
-
-                                if (_dnsServer.Forwarders != null)
-                                {
-                                    List<NameServerAddress> forwarders = new List<NameServerAddress>();
-
-                                    foreach (NameServerAddress forwarder in _dnsServer.Forwarders)
-                                    {
-                                        if (forwarder.Protocol == forwarderProtocol)
-                                            forwarders.Add(forwarder);
-                                        else
-                                            forwarders.Add(forwarder.ChangeProtocol(forwarderProtocol));
-                                    }
-
-                                    _dnsServer.Forwarders = forwarders;
-                                }
-                            }
-
-                            {
-                                int count = bR.ReadByte();
-                                if (count > 0)
-                                {
-                                    if (version > 2)
-                                    {
-                                        for (int i = 0; i < count; i++)
-                                            LoadCredentials(bR.ReadShortString(), bR.ReadShortString());
-                                    }
-                                    else
-                                    {
-                                        for (int i = 0; i < count; i++)
-                                            SetCredentials(bR.ReadShortString(), bR.ReadShortString());
-                                    }
-                                }
-                            }
-
-                            if (version <= 6)
-                            {
-                                int count = bR.ReadInt32();
-                                _configDisabledZones = new List<string>(count);
-
-                                for (int i = 0; i < count; i++)
-                                {
-                                    string domain = bR.ReadShortString();
-                                    _configDisabledZones.Add(domain);
-                                }
-                            }
-
-                            if (version >= 18)
-                                _dnsServer.EnableBlocking = bR.ReadBoolean();
-                            else
-                                _dnsServer.EnableBlocking = true;
-
-                            if (version >= 18)
-                                _dnsServer.BlockingType = (DnsServerBlockingType)bR.ReadByte();
-                            else if (version >= 16)
-                                _dnsServer.BlockingType = bR.ReadBoolean() ? DnsServerBlockingType.NxDomain : DnsServerBlockingType.AnyAddress;
-                            else
-                                _dnsServer.BlockingType = DnsServerBlockingType.AnyAddress;
-
-                            if (version >= 18)
-                            {
-                                //read custom blocking addresses
-                                int count = bR.ReadByte();
-                                if (count > 0)
-                                {
-                                    List<DnsARecordData> dnsARecords = new List<DnsARecordData>();
-                                    List<DnsAAAARecordData> dnsAAAARecords = new List<DnsAAAARecordData>();
-
-                                    for (int i = 0; i < count; i++)
-                                    {
-                                        IPAddress customAddress = IPAddressExtension.Parse(bR);
-
-                                        switch (customAddress.AddressFamily)
-                                        {
-                                            case AddressFamily.InterNetwork:
-                                                dnsARecords.Add(new DnsARecordData(customAddress));
-                                                break;
-
-                                            case AddressFamily.InterNetworkV6:
-                                                dnsAAAARecords.Add(new DnsAAAARecordData(customAddress));
-                                                break;
-                                        }
-                                    }
-
-                                    _dnsServer.CustomBlockingARecords = dnsARecords;
-                                    _dnsServer.CustomBlockingAAAARecords = dnsAAAARecords;
-                                }
-                            }
-                            else
-                            {
-                                _dnsServer.CustomBlockingARecords = null;
-                                _dnsServer.CustomBlockingAAAARecords = null;
-                            }
-
-                            if (version > 4)
-                            {
-                                //read block list urls
-                                int count = bR.ReadByte();
-
-                                for (int i = 0; i < count; i++)
-                                {
-                                    string listUrl = bR.ReadShortString();
-
-                                    if (listUrl.StartsWith("!"))
-                                        _dnsServer.BlockListZoneManager.AllowListUrls.Add(new Uri(listUrl.Substring(1)));
-                                    else
-                                        _dnsServer.BlockListZoneManager.BlockListUrls.Add(new Uri(listUrl));
-                                }
-
-                                _blockListLastUpdatedOn = bR.ReadDateTime();
-
-                                if (version >= 13)
-                                    _blockListUpdateIntervalHours = bR.ReadInt32();
-                            }
-                            else
-                            {
-                                _dnsServer.BlockListZoneManager.AllowListUrls.Clear();
-                                _dnsServer.BlockListZoneManager.BlockListUrls.Clear();
-                                _blockListLastUpdatedOn = DateTime.MinValue;
-                                _blockListUpdateIntervalHours = 24;
-                            }
-
-                            if (version >= 11)
-                            {
-                                int count = bR.ReadByte();
-                                if (count > 0)
-                                {
-                                    IPEndPoint[] localEndPoints = new IPEndPoint[count];
-
-                                    for (int i = 0; i < count; i++)
-                                        localEndPoints[i] = (IPEndPoint)EndPointExtension.Parse(bR);
-
-                                    _dnsServer.LocalEndPoints = localEndPoints;
-                                }
-                            }
-                            else if (version >= 6)
-                            {
-                                int count = bR.ReadByte();
-                                if (count > 0)
-                                {
-                                    IPEndPoint[] localEndPoints = new IPEndPoint[count];
-
-                                    for (int i = 0; i < count; i++)
-                                        localEndPoints[i] = new IPEndPoint(IPAddressExtension.Parse(bR), 53);
-
-                                    _dnsServer.LocalEndPoints = localEndPoints;
-                                }
-                            }
-                            else
-                            {
-                                _dnsServer.LocalEndPoints = new IPEndPoint[] { new IPEndPoint(IPAddress.Any, 53), new IPEndPoint(IPAddress.IPv6Any, 53) };
-                            }
-
-                            if (version >= 8)
-                            {
-                                _dnsServer.EnableDnsOverHttp = bR.ReadBoolean();
-                                _dnsServer.EnableDnsOverTls = bR.ReadBoolean();
-                                _dnsServer.EnableDnsOverHttps = bR.ReadBoolean();
-                                _dnsTlsCertificatePath = bR.ReadShortString();
-                                _dnsTlsCertificatePassword = bR.ReadShortString();
-
-                                if (_dnsTlsCertificatePath.Length == 0)
-                                    _dnsTlsCertificatePath = null;
-
-                                if (_dnsTlsCertificatePath != null)
-                                {
-                                    try
-                                    {
-                                        LoadDnsTlsCertificate(_dnsTlsCertificatePath, _dnsTlsCertificatePassword);
-                                    }
-                                    catch (Exception ex)
-                                    {
-                                        _log.Write("DNS Server encountered an error while loading DNS Server TLS certificate: " + _dnsTlsCertificatePath + "\r\n" + ex.ToString());
-                                    }
-
-                                    StartTlsCertificateUpdateTimer();
-                                }
-                            }
-                            else
-                            {
-                                _dnsServer.EnableDnsOverHttp = false;
-                                _dnsServer.EnableDnsOverTls = false;
-                                _dnsServer.EnableDnsOverHttps = false;
-                                _dnsTlsCertificatePath = string.Empty;
-                                _dnsTlsCertificatePassword = string.Empty;
-                            }
-
-                            if (version >= 19)
-                            {
-                                _dnsServer.CacheZoneManager.MinimumRecordTtl = bR.ReadUInt32();
-                                _dnsServer.CacheZoneManager.MaximumRecordTtl = bR.ReadUInt32();
-                                _dnsServer.CacheZoneManager.NegativeRecordTtl = bR.ReadUInt32();
-                                _dnsServer.CacheZoneManager.FailureRecordTtl = bR.ReadUInt32();
-                            }
-                            else
-                            {
-                                _dnsServer.CacheZoneManager.MinimumRecordTtl = CacheZoneManager.MINIMUM_RECORD_TTL;
-                                _dnsServer.CacheZoneManager.MaximumRecordTtl = CacheZoneManager.MAXIMUM_RECORD_TTL;
-                                _dnsServer.CacheZoneManager.NegativeRecordTtl = CacheZoneManager.NEGATIVE_RECORD_TTL;
-                                _dnsServer.CacheZoneManager.FailureRecordTtl = CacheZoneManager.FAILURE_RECORD_TTL;
-                            }
-
-                            if (version >= 21)
-                            {
-                                int count = bR.ReadByte();
-                                Dictionary<string, TsigKey> tsigKeys = new Dictionary<string, TsigKey>(count);
-
-                                for (int i = 0; i < count; i++)
-                                {
-                                    string keyName = bR.ReadShortString();
-                                    string sharedSecret = bR.ReadShortString();
-                                    TsigAlgorithm algorithm = (TsigAlgorithm)bR.ReadByte();
-
-                                    tsigKeys.Add(keyName, new TsigKey(keyName, sharedSecret, algorithm));
-                                }
-
-                                _dnsServer.TsigKeys = tsigKeys;
-                            }
-                            else if (version >= 20)
-                            {
-                                int count = bR.ReadByte();
-                                Dictionary<string, TsigKey> tsigKeys = new Dictionary<string, TsigKey>(count);
-
-                                for (int i = 0; i < count; i++)
-                                {
-                                    string keyName = bR.ReadShortString();
-                                    string sharedSecret = bR.ReadShortString();
-
-                                    tsigKeys.Add(keyName, new TsigKey(keyName, sharedSecret, TsigAlgorithm.HMAC_SHA256));
-                                }
-
-                                _dnsServer.TsigKeys = tsigKeys;
-                            }
-                            else
-                            {
-                                _dnsServer.TsigKeys = null;
-                            }
-
-                            if (version >= 22)
-                                _dnsServer.NsRevalidation = bR.ReadBoolean();
-                            else
-                                _dnsServer.NsRevalidation = true; //default true for security reasons
-
-                            if (version >= 23)
-                            {
-                                _dnsServer.AllowTxtBlockingReport = bR.ReadBoolean();
-                                _zonesApi.DefaultRecordTtl = bR.ReadUInt32();
-                            }
-                            else
-                            {
-                                _dnsServer.AllowTxtBlockingReport = true;
-                                _zonesApi.DefaultRecordTtl = 3600;
-                            }
-
-                            if (version >= 24)
-                            {
-                                _webServiceUseSelfSignedTlsCertificate = bR.ReadBoolean();
-
-                                SelfSignedCertCheck(false, false);
-                            }
-                            else
-                            {
-                                _webServiceUseSelfSignedTlsCertificate = false;
-                            }
-
-                            if (version >= 25)
-                                _dnsServer.UdpPayloadSize = bR.ReadUInt16();
-                            else
-                                _dnsServer.UdpPayloadSize = DnsDatagram.EDNS_DEFAULT_UDP_PAYLOAD_SIZE;
-
-                            if (version >= 26)
-                            {
-                                _dnsServer.DnssecValidation = bR.ReadBoolean();
-
-                                _dnsServer.ResolverRetries = bR.ReadInt32();
-                                _dnsServer.ResolverTimeout = bR.ReadInt32();
-                                _dnsServer.ResolverMaxStackCount = bR.ReadInt32();
-
-                                _dnsServer.ForwarderRetries = bR.ReadInt32();
-                                _dnsServer.ForwarderTimeout = bR.ReadInt32();
-                                _dnsServer.ForwarderConcurrency = bR.ReadInt32();
-
-                                _dnsServer.ClientTimeout = bR.ReadInt32();
-                                _dnsServer.TcpSendTimeout = bR.ReadInt32();
-                                _dnsServer.TcpReceiveTimeout = bR.ReadInt32();
-                            }
-                            else
-                            {
-                                _dnsServer.DnssecValidation = true;
-                                CreateForwarderZoneToDisableDnssecForNTP();
-
-                                _dnsServer.ResolverRetries = 2;
-                                _dnsServer.ResolverTimeout = 2000;
-                                _dnsServer.ResolverMaxStackCount = 16;
-
-                                _dnsServer.ForwarderRetries = 3;
-                                _dnsServer.ForwarderTimeout = 2000;
-                                _dnsServer.ForwarderConcurrency = 2;
-
-                                _dnsServer.ClientTimeout = 4000;
-                                _dnsServer.TcpSendTimeout = 10000;
-                                _dnsServer.TcpReceiveTimeout = 10000;
-                            }
-
-                            if (version >= 27)
-                                _dnsServer.CacheZoneManager.MaximumEntries = bR.ReadInt32();
-                            else
-                                _dnsServer.CacheZoneManager.MaximumEntries = 10000;
-
-                            break;
-
-                        default:
-                            throw new InvalidDataException("DNS Server config version not supported.");
-                    }
-                }
-
-                _log.Write("DNS Server config file was loaded: " + configFile);
-
-                if (passwordResetOption)
-                {
-                    SetCredentials("admin", "admin");
-
-                    _log.Write("DNS Server reset password for user: admin");
-                    SaveConfigFile();
-
-                    try
-                    {
-                        File.Delete(configFile);
-                    }
-                    catch
-                    { }
-                }
-
-                if (version <= 6)
-                    SaveConfigFile(); //save as new config version to avoid loading old version next time
-            }
-            catch (FileNotFoundException)
-            {
-                _log.Write("DNS Server config file was not found: " + configFile);
-                _log.Write("DNS Server is restoring default config file.");
-
-                string serverDomain = Environment.GetEnvironmentVariable("DNS_SERVER_DOMAIN");
-                if (!string.IsNullOrEmpty(serverDomain))
-                    _dnsServer.ServerDomain = serverDomain;
-
-                string adminPassword = Environment.GetEnvironmentVariable("DNS_SERVER_ADMIN_PASSWORD");
-                string adminPasswordFile = Environment.GetEnvironmentVariable("DNS_SERVER_ADMIN_PASSWORD_FILE");
-
-                if (!string.IsNullOrEmpty(adminPassword))
-                {
-                    SetCredentials("admin", adminPassword);
-                }
-                else if (!string.IsNullOrEmpty(adminPasswordFile))
+                if ((_webServiceSslServerAuthenticationOptions is null) || string.IsNullOrEmpty(_webServiceTlsCertificatePath))
                 {
                     try
                     {
-                        using (StreamReader sR = new StreamReader(adminPasswordFile, true))
+                        LoadWebServiceTlsCertificate(selfSignedCertificateFilePath, null);
+
+                        if (!forceGenerateNew)
                         {
-                            string password = sR.ReadLine();
-                            SetCredentials("admin", password);
+                            if (_webServiceSslServerAuthenticationOptions.ServerCertificateContext.TargetCertificate.NotAfter < DateTime.UtcNow.AddYears(1))
+                            {
+                                _log.Write("Web Service TLS self signed certificate is nearing expiration and will be regenerated.");
+                                CheckAndLoadSelfSignedCertificate(true, throwException); //force generate new cert
+
+                                if (_clusterManager.ClusterInitialized)
+                                    _clusterManager.UpdateSelfNodeUrlAndCertificate();
+                            }
                         }
                     }
                     catch (Exception ex)
                     {
-                        _log.Write(ex);
+                        _log.Write("DNS Server encountered an error while loading self signed Web Service TLS certificate: " + selfSignedCertificateFilePath, ex);
 
-                        SetCredentials("admin", "admin");
+                        if (throwException)
+                            throw;
                     }
                 }
-                else
-                {
-                    SetCredentials("admin", "admin");
-                }
-
-                string strPreferIPv6 = Environment.GetEnvironmentVariable("DNS_SERVER_PREFER_IPV6");
-                if (!string.IsNullOrEmpty(strPreferIPv6))
-                    _dnsServer.PreferIPv6 = bool.Parse(strPreferIPv6);
-
-                string strDnsOverHttp = Environment.GetEnvironmentVariable("DNS_SERVER_OPTIONAL_PROTOCOL_DNS_OVER_HTTP");
-                if (!string.IsNullOrEmpty(strDnsOverHttp))
-                    _dnsServer.EnableDnsOverHttp = bool.Parse(strDnsOverHttp);
-
-                string strRecursion = Environment.GetEnvironmentVariable("DNS_SERVER_RECURSION");
-                if (!string.IsNullOrEmpty(strRecursion))
-                    _dnsServer.Recursion = Enum.Parse<DnsServerRecursion>(strRecursion, true);
-                else
-                    _dnsServer.Recursion = DnsServerRecursion.AllowOnlyForPrivateNetworks; //default for security reasons
-
-                string strRecursionDeniedNetworks = Environment.GetEnvironmentVariable("DNS_SERVER_RECURSION_DENIED_NETWORKS");
-                if (!string.IsNullOrEmpty(strRecursionDeniedNetworks))
-                {
-                    string[] strRecursionDeniedNetworkAddresses = strRecursionDeniedNetworks.Split(new char[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
-                    NetworkAddress[] networks = new NetworkAddress[strRecursionDeniedNetworkAddresses.Length];
-
-                    for (int i = 0; i < networks.Length; i++)
-                        networks[i] = NetworkAddress.Parse(strRecursionDeniedNetworkAddresses[i].Trim());
-
-                    _dnsServer.RecursionDeniedNetworks = networks;
-                }
-
-                string strRecursionAllowedNetworks = Environment.GetEnvironmentVariable("DNS_SERVER_RECURSION_ALLOWED_NETWORKS");
-                if (!string.IsNullOrEmpty(strRecursionAllowedNetworks))
-                {
-                    string[] strRecursionAllowedNetworkAddresses = strRecursionAllowedNetworks.Split(new char[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
-                    NetworkAddress[] networks = new NetworkAddress[strRecursionAllowedNetworkAddresses.Length];
-
-                    for (int i = 0; i < networks.Length; i++)
-                        networks[i] = NetworkAddress.Parse(strRecursionAllowedNetworkAddresses[i].Trim());
-
-                    _dnsServer.RecursionAllowedNetworks = networks;
-                }
-
-                string strEnableBlocking = Environment.GetEnvironmentVariable("DNS_SERVER_ENABLE_BLOCKING");
-                if (!string.IsNullOrEmpty(strEnableBlocking))
-                    _dnsServer.EnableBlocking = bool.Parse(strEnableBlocking);
-
-                string strAllowTxtBlockingReport = Environment.GetEnvironmentVariable("DNS_SERVER_ALLOW_TXT_BLOCKING_REPORT");
-                if (!string.IsNullOrEmpty(strAllowTxtBlockingReport))
-                    _dnsServer.AllowTxtBlockingReport = bool.Parse(strAllowTxtBlockingReport);
-
-                string strForwarders = Environment.GetEnvironmentVariable("DNS_SERVER_FORWARDERS");
-                if (!string.IsNullOrEmpty(strForwarders))
-                {
-                    DnsTransportProtocol forwarderProtocol;
-
-                    string strForwarderProtocol = Environment.GetEnvironmentVariable("DNS_SERVER_FORWARDER_PROTOCOL");
-                    if (string.IsNullOrEmpty(strForwarderProtocol))
-                        forwarderProtocol = DnsTransportProtocol.Udp;
-                    else
-                        forwarderProtocol = Enum.Parse<DnsTransportProtocol>(strForwarderProtocol, true);
-
-                    List<NameServerAddress> forwarders = new List<NameServerAddress>();
-                    string[] strForwardersAddresses = strForwarders.Split(new char[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
-
-                    foreach (string strForwarderAddress in strForwardersAddresses)
-                        forwarders.Add(new NameServerAddress(strForwarderAddress.Trim(), forwarderProtocol));
-
-                    _dnsServer.Forwarders = forwarders;
-                }
-
-                string strUseLocalTime = Environment.GetEnvironmentVariable("DNS_SERVER_LOG_USING_LOCAL_TIME");
-                if (!string.IsNullOrEmpty(strUseLocalTime))
-                    _log.UseLocalTime = bool.Parse(strUseLocalTime);
-
-                _dnsServer.RandomizeName = true; //default true to enable security feature
-                _dnsServer.QnameMinimization = true; //default true to enable privacy feature
-                _dnsServer.NsRevalidation = true; //default true for security reasons
-
-                _dnsServer.DnssecValidation = true;
-                CreateForwarderZoneToDisableDnssecForNTP();
-
-                _dnsServer.CacheZoneManager.MaximumEntries = 10000;
-
-                SaveConfigFile();
             }
-            catch (Exception ex)
+            else
             {
-                _log.Write("DNS Server encountered an error while loading config file: " + configFile + "\r\n" + ex.ToString());
-                _log.Write("Note: You may try deleting the config file to fix this issue. However, you will lose DNS settings but, zone data wont be affected.");
-                throw;
+                File.Delete(selfSignedCertificateFilePath);
             }
-        }
-
-        private void CreateForwarderZoneToDisableDnssecForNTP()
-        {
-            if (Environment.OSVersion.Platform == PlatformID.Unix)
-            {
-                //adding a conditional forwarder zone for disabling DNSSEC validation for ntp.org so that systems with no real-time clock can sync time
-                string ntpDomain = "ntp.org";
-                string fwdRecordComments = "This forwarder zone was automatically created to disable DNSSEC validation for ntp.org to allow systems with no real-time clock (e.g. Raspberry Pi) to sync time via NTP when booting.";
-                if (_dnsServer.AuthZoneManager.CreateForwarderZone(ntpDomain, DnsTransportProtocol.Udp, "this-server", false, NetProxyType.None, null, 0, null, null, fwdRecordComments) is not null)
-                {
-                    Directory.CreateDirectory(Path.Combine(_dnsServer.ConfigFolder, "zones"));
-                    _dnsServer.AuthZoneManager.SaveZoneFile(ntpDomain);
-                }
-            }
-        }
-
-        private void SaveConfigFile()
-        {
-            string configFile = Path.Combine(_configFolder, "dns.config");
-
-            using (MemoryStream mS = new MemoryStream())
-            {
-                //serialize config
-                BinaryWriter bW = new BinaryWriter(mS);
-
-                bW.Write(Encoding.ASCII.GetBytes("DS")); //format
-                bW.Write((byte)27); //version
-
-                bW.WriteShortString(_dnsServer.ServerDomain);
-                bW.Write(_webServiceHttpPort);
-
-                {
-                    bW.Write(Convert.ToByte(_webServiceLocalAddresses.Count));
-
-                    foreach (IPAddress localAddress in _webServiceLocalAddresses)
-                        localAddress.WriteTo(bW);
-                }
-
-                bW.Write(_webServiceTlsPort);
-                bW.Write(_webServiceEnableTls);
-                bW.Write(_webServiceHttpToTlsRedirect);
-
-                if (_webServiceTlsCertificatePath == null)
-                    bW.WriteShortString(string.Empty);
-                else
-                    bW.WriteShortString(_webServiceTlsCertificatePath);
-
-                if (_webServiceTlsCertificatePassword == null)
-                    bW.WriteShortString(string.Empty);
-                else
-                    bW.WriteShortString(_webServiceTlsCertificatePassword);
-
-                bW.Write(_dnsServer.PreferIPv6);
-
-                bW.Write(_dnsServer.QueryLogManager != null); //logQueries
-                bW.Write(_dnsServer.StatsManager.MaxStatFileDays);
-
-                bW.Write((byte)_dnsServer.Recursion);
-
-                if (_dnsServer.RecursionDeniedNetworks is null)
-                {
-                    bW.Write((byte)0);
-                }
-                else
-                {
-                    bW.Write(Convert.ToByte(_dnsServer.RecursionDeniedNetworks.Count));
-                    foreach (NetworkAddress networkAddress in _dnsServer.RecursionDeniedNetworks)
-                        networkAddress.WriteTo(bW);
-                }
-
-                if (_dnsServer.RecursionAllowedNetworks is null)
-                {
-                    bW.Write((byte)0);
-                }
-                else
-                {
-                    bW.Write(Convert.ToByte(_dnsServer.RecursionAllowedNetworks.Count));
-                    foreach (NetworkAddress networkAddress in _dnsServer.RecursionAllowedNetworks)
-                        networkAddress.WriteTo(bW);
-                }
-
-                bW.Write(_dnsServer.RandomizeName);
-                bW.Write(_dnsServer.QnameMinimization);
-
-                bW.Write(_dnsServer.QpmLimitRequests);
-                bW.Write(_dnsServer.QpmLimitErrors);
-                bW.Write(_dnsServer.QpmLimitSampleMinutes);
-                bW.Write(_dnsServer.QpmLimitIPv4PrefixLength);
-                bW.Write(_dnsServer.QpmLimitIPv6PrefixLength);
-
-                bW.Write(_dnsServer.ServeStale);
-                bW.Write(_dnsServer.CacheZoneManager.ServeStaleTtl);
-
-                bW.Write(_dnsServer.CachePrefetchEligibility);
-                bW.Write(_dnsServer.CachePrefetchTrigger);
-                bW.Write(_dnsServer.CachePrefetchSampleIntervalInMinutes);
-                bW.Write(_dnsServer.CachePrefetchSampleEligibilityHitsPerHour);
-
-                if (_dnsServer.Proxy == null)
-                {
-                    bW.Write((byte)NetProxyType.None);
-                }
-                else
-                {
-                    bW.Write((byte)_dnsServer.Proxy.Type);
-                    bW.WriteShortString(_dnsServer.Proxy.Address);
-                    bW.Write(_dnsServer.Proxy.Port);
-
-                    NetworkCredential credential = _dnsServer.Proxy.Credential;
-
-                    if (credential == null)
-                    {
-                        bW.Write(false);
-                    }
-                    else
-                    {
-                        bW.Write(true);
-                        bW.WriteShortString(credential.UserName);
-                        bW.WriteShortString(credential.Password);
-                    }
-
-                    //bypass list
-                    {
-                        bW.Write(Convert.ToByte(_dnsServer.Proxy.BypassList.Count));
-
-                        foreach (NetProxyBypassItem item in _dnsServer.Proxy.BypassList)
-                            bW.WriteShortString(item.Value);
-                    }
-                }
-
-                if (_dnsServer.Forwarders == null)
-                {
-                    bW.Write((byte)0);
-                }
-                else
-                {
-                    bW.Write(Convert.ToByte(_dnsServer.Forwarders.Count));
-
-                    foreach (NameServerAddress forwarder in _dnsServer.Forwarders)
-                        forwarder.WriteTo(bW);
-                }
-
-                {
-                    bW.Write(Convert.ToByte(_credentials.Count));
-
-                    foreach (KeyValuePair<string, string> credential in _credentials)
-                    {
-                        bW.WriteShortString(credential.Key);
-                        bW.WriteShortString(credential.Value);
-                    }
-                }
-
-                //block list
-                bW.Write(_dnsServer.EnableBlocking);
-                bW.Write((byte)_dnsServer.BlockingType);
-
-                {
-                    bW.Write(Convert.ToByte(_dnsServer.CustomBlockingARecords.Count + _dnsServer.CustomBlockingAAAARecords.Count));
-
-                    foreach (DnsARecordData record in _dnsServer.CustomBlockingARecords)
-                        record.Address.WriteTo(bW);
-
-                    foreach (DnsAAAARecordData record in _dnsServer.CustomBlockingAAAARecords)
-                        record.Address.WriteTo(bW);
-                }
-
-                {
-                    bW.Write(Convert.ToByte(_dnsServer.BlockListZoneManager.AllowListUrls.Count + _dnsServer.BlockListZoneManager.BlockListUrls.Count));
-
-                    foreach (Uri allowListUrl in _dnsServer.BlockListZoneManager.AllowListUrls)
-                        bW.WriteShortString("!" + allowListUrl.AbsoluteUri);
-
-                    foreach (Uri blockListUrl in _dnsServer.BlockListZoneManager.BlockListUrls)
-                        bW.WriteShortString(blockListUrl.AbsoluteUri);
-
-                    bW.Write(_blockListLastUpdatedOn);
-                    bW.Write(_blockListUpdateIntervalHours);
-                }
-
-
-                {
-                    bW.Write(Convert.ToByte(_dnsServer.LocalEndPoints.Count));
-
-                    foreach (IPEndPoint localEP in _dnsServer.LocalEndPoints)
-                        localEP.WriteTo(bW);
-                }
-
-                bW.Write(_dnsServer.EnableDnsOverHttp);
-                bW.Write(_dnsServer.EnableDnsOverTls);
-                bW.Write(_dnsServer.EnableDnsOverHttps);
-
-                if (_dnsTlsCertificatePath == null)
-                    bW.WriteShortString(string.Empty);
-                else
-                    bW.WriteShortString(_dnsTlsCertificatePath);
-
-                if (_dnsTlsCertificatePassword == null)
-                    bW.WriteShortString(string.Empty);
-                else
-                    bW.WriteShortString(_dnsTlsCertificatePassword);
-
-                bW.Write(_dnsServer.CacheZoneManager.MinimumRecordTtl);
-                bW.Write(_dnsServer.CacheZoneManager.MaximumRecordTtl);
-                bW.Write(_dnsServer.CacheZoneManager.NegativeRecordTtl);
-                bW.Write(_dnsServer.CacheZoneManager.FailureRecordTtl);
-
-                if (_dnsServer.TsigKeys is null)
-                {
-                    bW.Write((byte)0);
-                }
-                else
-                {
-                    bW.Write(Convert.ToByte(_dnsServer.TsigKeys.Count));
-
-                    foreach (KeyValuePair<string, TsigKey> tsigKey in _dnsServer.TsigKeys)
-                    {
-                        bW.WriteShortString(tsigKey.Key);
-                        bW.WriteShortString(tsigKey.Value.SharedSecret);
-                        bW.Write((byte)tsigKey.Value.Algorithm);
-                    }
-                }
-
-                bW.Write(_dnsServer.NsRevalidation);
-                bW.Write(_dnsServer.AllowTxtBlockingReport);
-                bW.Write(_zonesApi.DefaultRecordTtl);
-                bW.Write(_webServiceUseSelfSignedTlsCertificate);
-                bW.Write(_dnsServer.UdpPayloadSize);
-                bW.Write(_dnsServer.DnssecValidation);
-
-                bW.Write(_dnsServer.ResolverRetries);
-                bW.Write(_dnsServer.ResolverTimeout);
-                bW.Write(_dnsServer.ResolverMaxStackCount);
-
-                bW.Write(_dnsServer.ForwarderRetries);
-                bW.Write(_dnsServer.ForwarderTimeout);
-                bW.Write(_dnsServer.ForwarderConcurrency);
-
-                bW.Write(_dnsServer.ClientTimeout);
-                bW.Write(_dnsServer.TcpSendTimeout);
-                bW.Write(_dnsServer.TcpReceiveTimeout);
-
-                bW.Write(_dnsServer.CacheZoneManager.MaximumEntries);
-
-                //write config
-                mS.Position = 0;
-
-                using (FileStream fS = new FileStream(configFile, FileMode.Create, FileAccess.Write))
-                {
-                    mS.CopyTo(fS);
-                }
-            }
-
-            _log.Write("DNS Server config file was saved: " + configFile);
         }
 
         #endregion
 
-        #region web service start stop
+        #region secondary catalog zones
 
-        private void StartDnsWebService()
+        private void AuthZoneManager_SecondaryCatalogZoneAdded(object sender, SecondaryCatalogEventArgs e)
         {
-            int acceptTasks = Math.Max(1, Environment.ProcessorCount);
+            AuthZoneInfo secondaryCatalogZoneInfo = new AuthZoneInfo(sender as ApexZone);
+            AuthZoneInfo memberZoneInfo = e.ZoneInfo;
 
-            //HTTP service
-            try
-            {
-                string webServiceHostname = null;
+            //clone user/group permissions from source zone
+            Permission sourceZonePermissions = _authManager.GetPermission(PermissionSection.Zones, secondaryCatalogZoneInfo.Name);
 
-                _webService = new HttpListener();
-                IPAddress httpAddress = null;
+            foreach (KeyValuePair<User, PermissionFlag> userPermission in sourceZonePermissions.UserPermissions)
+                _authManager.SetPermission(PermissionSection.Zones, memberZoneInfo.Name, userPermission.Key, userPermission.Value);
 
-                foreach (IPAddress webServiceLocalAddress in _webServiceLocalAddresses)
-                {
-                    string host;
+            foreach (KeyValuePair<Group, PermissionFlag> groupPermissions in sourceZonePermissions.GroupPermissions)
+                _authManager.SetPermission(PermissionSection.Zones, memberZoneInfo.Name, groupPermissions.Key, groupPermissions.Value);
 
-                    if (webServiceLocalAddress.Equals(IPAddress.Any))
-                    {
-                        host = "+";
+            //set default permissions
+            _authManager.SetPermission(PermissionSection.Zones, memberZoneInfo.Name, _authManager.GetGroup(Group.ADMINISTRATORS), PermissionFlag.ViewModifyDelete);
+            _authManager.SetPermission(PermissionSection.Zones, memberZoneInfo.Name, _authManager.GetGroup(Group.DNS_ADMINISTRATORS), PermissionFlag.ViewModifyDelete);
+            _authManager.SaveConfigFile();
 
-                        httpAddress = IPAddress.Loopback;
-                    }
-                    else if (webServiceLocalAddress.Equals(IPAddress.IPv6Any))
-                    {
-                        host = "+";
+            //sync dnssec private keys for secondary members zone when it is a cluster secondary catalog zone
+            if (_clusterManager.ClusterInitialized && (memberZoneInfo.Type == AuthZoneType.Secondary) && secondaryCatalogZoneInfo.Name.Equals("cluster-catalog." + _clusterManager.ClusterDomain, StringComparison.OrdinalIgnoreCase))
+                _clusterManager.TriggerRefreshForConfig([memberZoneInfo.Name]);
 
-                        if ((httpAddress == null) || !IPAddress.IsLoopback(httpAddress))
-                            httpAddress = IPAddress.IPv6Loopback;
-                    }
-                    else
-                    {
-                        if (webServiceLocalAddress.AddressFamily == AddressFamily.InterNetworkV6)
-                            host = "[" + webServiceLocalAddress.ToString() + "]";
-                        else
-                            host = webServiceLocalAddress.ToString();
-
-                        if (httpAddress == null)
-                            httpAddress = webServiceLocalAddress;
-
-                        if (webServiceHostname == null)
-                            webServiceHostname = host;
-                    }
-
-                    _webService.Prefixes.Add("http://" + host + ":" + _webServiceHttpPort + "/");
-                }
-
-                _webService.Start();
-
-                if (httpAddress == null)
-                    httpAddress = IPAddress.Loopback;
-
-                _webServiceHttpEP = new IPEndPoint(httpAddress, _webServiceHttpPort);
-
-                _webServiceHostname = webServiceHostname ?? Environment.MachineName.ToLower();
-            }
-            catch (Exception ex)
-            {
-                _log.Write("Web Service failed to bind using default hostname. Attempting to bind again using 'localhost' hostname.\r\n" + ex.ToString());
-
-                try
-                {
-                    _webService = new HttpListener();
-                    _webService.Prefixes.Add("http://localhost:" + _webServiceHttpPort + "/");
-                    _webService.Prefixes.Add("http://127.0.0.1:" + _webServiceHttpPort + "/");
-                    _webService.Start();
-                }
-                catch
-                {
-                    _webService = new HttpListener();
-                    _webService.Prefixes.Add("http://localhost:" + _webServiceHttpPort + "/");
-                    _webService.Start();
-                }
-
-                _webServiceHttpEP = new IPEndPoint(IPAddress.Loopback, _webServiceHttpPort);
-
-                _webServiceHostname = "localhost";
-            }
-
-            _webService.IgnoreWriteExceptions = true;
-
-            for (int i = 0; i < acceptTasks; i++)
-            {
-                _ = Task.Factory.StartNew(delegate ()
-                {
-                    return AcceptWebRequestAsync();
-                }, CancellationToken.None, TaskCreationOptions.DenyChildAttach, _webServiceTaskScheduler);
-            }
-
-            _log.Write(new IPEndPoint(IPAddress.Any, _webServiceHttpPort), "HTTP Web Service was started successfully.");
-
-            //TLS service
-            if (_webServiceEnableTls && (_webServiceTlsCertificate != null))
-            {
-                List<Socket> webServiceTlsListeners = new List<Socket>();
-
-                try
-                {
-                    foreach (IPAddress webServiceLocalAddress in _webServiceLocalAddresses)
-                    {
-                        Socket tlsListener = new Socket(webServiceLocalAddress.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
-
-                        tlsListener.Bind(new IPEndPoint(webServiceLocalAddress, _webServiceTlsPort));
-                        tlsListener.Listen(10);
-
-                        webServiceTlsListeners.Add(tlsListener);
-                    }
-
-                    foreach (Socket tlsListener in webServiceTlsListeners)
-                    {
-                        for (int i = 0; i < acceptTasks; i++)
-                        {
-                            _ = Task.Factory.StartNew(delegate ()
-                            {
-                                return AcceptTlsWebRequestAsync(tlsListener);
-                            }, CancellationToken.None, TaskCreationOptions.DenyChildAttach, _webServiceTaskScheduler);
-                        }
-                    }
-
-                    _webServiceTlsListeners = webServiceTlsListeners;
-
-                    _log.Write(new IPEndPoint(IPAddress.Any, _webServiceHttpPort), "TLS Web Service was started successfully.");
-                }
-                catch (Exception ex)
-                {
-                    _log.Write("TLS Web Service failed to start.\r\n" + ex.ToString());
-
-                    foreach (Socket tlsListener in webServiceTlsListeners)
-                        tlsListener.Dispose();
-                }
-            }
+            //delete cache for this zone to allow rebuilding cache data as needed by stub or forwarder zone
+            _dnsServer.CacheZoneManager.DeleteZone(memberZoneInfo.Name);
         }
 
-        private void StopDnsWebService()
+        private void AuthZoneManager_SecondaryCatalogZoneRemoved(object sender, SecondaryCatalogEventArgs e)
         {
-            _webService.Stop();
+            _authManager.RemoveAllPermissions(PermissionSection.Zones, e.ZoneInfo.Name);
+            _authManager.SaveConfigFile();
 
-            if (_webServiceTlsListeners != null)
-            {
-                foreach (Socket tlsListener in _webServiceTlsListeners)
-                    tlsListener.Dispose();
-
-                _webServiceTlsListeners = null;
-            }
+            //delete cache for this zone to allow rebuilding cache data without using the current zone
+            _dnsServer.CacheZoneManager.DeleteZone(e.ZoneInfo.Name);
         }
-
-        #endregion
 
         #endregion
 
         #region public
 
-        public void Start()
+        public async Task StartAsync(bool throwIfBindFails = false)
         {
             if (_disposed)
-                throw new ObjectDisposedException("WebService");
+                ObjectDisposedException.ThrowIf(_disposed, this);
 
-            if (_state != ServiceState.Stopped)
-                throw new InvalidOperationException("Web Service is already running.");
-
-            _state = ServiceState.Starting;
+            if (_isRunning)
+                throw new DnsWebServiceException("The DNS web service is already running.");
 
             try
             {
-                //get initial server domain
-                string dnsServerDomain = Environment.MachineName.ToLower();
-                if (!DnsClient.IsDomainNameValid(dnsServerDomain))
-                    dnsServerDomain = "dns-server-1"; //use this name instead since machine name is not a valid domain name
-
                 //init dns server
-                _dnsServer = new DnsServer(dnsServerDomain, _configFolder, Path.Combine(_appFolder, "dohwww"), _log);
+                _dnsServer = new DnsServer(_configFolder, Path.Combine(_appFolder, "dohwww"), _log);
 
                 //init dhcp server
                 _dhcpServer = new DhcpServer(Path.Combine(_configFolder, "scopes"), _log);
-                _dhcpServer.AuthZoneManager = _dnsServer.AuthZoneManager;
+                _dhcpServer.DnsServer = _dnsServer;
+                _dhcpServer.AuthManager = _authManager;
 
-                //load config
+                //load web service config file
                 LoadConfigFile();
 
+                //load dns config file
+                _dnsServer.LoadConfigFile();
+
                 //load all dns applications
-                _dnsServer.DnsApplicationManager.LoadAllApplications();
+                await _dnsServer.DnsApplicationManager.LoadAllApplicationsAsync();
 
                 //load all zones files
+                _dnsServer.AuthZoneManager.SecondaryCatalogZoneAdded += AuthZoneManager_SecondaryCatalogZoneAdded;
+                _dnsServer.AuthZoneManager.SecondaryCatalogZoneRemoved += AuthZoneManager_SecondaryCatalogZoneRemoved;
                 _dnsServer.AuthZoneManager.LoadAllZoneFiles();
+                InspectAndFixZonePermissions();
 
                 //disable zones from old config format
                 if (_configDisabledZones != null)
@@ -4572,71 +2938,73 @@ namespace DnsServerCore
                     }
                 }
 
-                //load allowed zone and blocked zone
+                //load allowed zone and blocked zone files
                 _dnsServer.AllowedZoneManager.LoadAllowedZoneFile();
                 _dnsServer.BlockedZoneManager.LoadBlockedZoneFile();
+                _dnsServer.BlockListZoneManager.LoadConfigFile();
 
-                //load block list zone async
-                if (_dnsServer.BlockListZoneManager.BlockListUrls.Count > 0)
+                //init cluster manager and load config file
+                _clusterManager = new ClusterManager(this);
+
+                //cert may have changed so update cluster certs when loading
+                if (_clusterManager.ClusterInitialized)
                 {
-                    ThreadPool.QueueUserWorkItem(delegate (object state)
+                    try
                     {
-                        try
-                        {
-                            _dnsServer.BlockListZoneManager.LoadBlockLists();
-                            StartBlockListUpdateTimer();
-                        }
-                        catch (Exception ex)
-                        {
-                            _log.Write(ex);
-                        }
-                    });
+                        _clusterManager.UpdateSelfNodeUrlAndCertificate();
+                    }
+                    catch (Exception ex)
+                    {
+                        _log.Write(ex);
+                    }
                 }
 
+                //start web service
+                if (throwIfBindFails)
+                    await StartWebServiceAsync(false);
+                else
+                    await TryStartWebServiceAsync([IPAddress.Any, IPAddress.IPv6Any], 5380, 53443);
+
                 //start dns and dhcp
-                _dnsServer.Start();
+                await _dnsServer.StartAsync(throwIfBindFails);
                 _dhcpServer.Start();
 
-                //start web service
-                StartDnsWebService();
-
-                _state = ServiceState.Running;
-
                 _log.Write("DNS Server (v" + _currentVersion.ToString() + ") was started successfully.");
+                _isRunning = true;
             }
             catch (Exception ex)
             {
-                _log.Write("Failed to start DNS Server (v" + _currentVersion.ToString() + ")\r\n" + ex.ToString());
+                _log.Write("Failed to start DNS Server (v" + _currentVersion.ToString() + ").", ex);
                 throw;
             }
         }
 
-        public void Stop()
+        public async Task StopAsync()
         {
-            if (_state != ServiceState.Running)
+            if (!_isRunning || _disposed)
                 return;
-
-            _state = ServiceState.Stopping;
 
             try
             {
-                StopDnsWebService();
-                _dnsServer.Dispose();
-                _dhcpServer.Dispose();
+                //stop cluster manager
+                _clusterManager?.Dispose();
 
-                StopBlockListUpdateTimer();
-                StopTlsCertificateUpdateTimer();
+                //stop web service
+                await StopWebServiceAsync();
 
-                if (_temporaryDisableBlockingTimer is not null)
-                    _temporaryDisableBlockingTimer.Dispose();
+                //stop dhcp
+                _dhcpServer?.Dispose();
 
-                _state = ServiceState.Stopped;
+                //stop dns & save cache to disk
+                if (_dnsServer is not null)
+                    await _dnsServer.DisposeAsync();
 
                 _log.Write("DNS Server (v" + _currentVersion.ToString() + ") was stopped successfully.");
+                _isRunning = false;
             }
             catch (Exception ex)
             {
-                _log.Write("Failed to stop DNS Server (v" + _currentVersion.ToString() + ")\r\n" + ex.ToString());
+                _log.Write("Failed to stop DNS Server (v" + _currentVersion.ToString() + ").", ex);
                 throw;
             }
         }
@@ -4645,17 +3013,17 @@ namespace DnsServerCore
 
         #region properties
 
-        internal LogManager Log
-        { get { return _log; } }
-
-        internal DnsServer DnsServer
+        public DnsServer DnsServer
         { get { return _dnsServer; } }
 
-        internal DhcpServer DhcpServer
-        { get { return _dhcpServer; } }
+        public DateTime UpTimeStamp
+        { get { return _uptimestamp; } }
 
         public string ConfigFolder
         { get { return _configFolder; } }
+
+        public string Version
+        { get { return GetCleanVersion(_currentVersion); } }
 
         public int WebServiceHttpPort
         { get { return _webServiceHttpPort; } }
@@ -4663,8 +3031,30 @@ namespace DnsServerCore
         public int WebServiceTlsPort
         { get { return _webServiceTlsPort; } }
 
-        public string WebServiceHostname
-        { get { return _webServiceHostname; } }
+        public bool IsWebServiceTlsEnabled
+        {
+            get
+            {
+                return _webServiceEnableTls && (_webServiceUseSelfSignedTlsCertificate || !string.IsNullOrEmpty(_webServiceTlsCertificatePath)) && (_webServiceSslServerAuthenticationOptions is not null);
+            }
+        }
+
+        internal X509Certificate2 WebServiceTlsCertificate
+        {
+            get
+            {
+                if (_webServiceSslServerAuthenticationOptions is null)
+                    return null;
+
+                return _webServiceSslServerAuthenticationOptions.ServerCertificateContext.TargetCertificate;
+            }
+        }
+
+        internal AuthManager AuthManager
+        { get { return _authManager; } }
+
+        internal LogManager LogManager
+        { get { return _log; } }
 
         #endregion
     }

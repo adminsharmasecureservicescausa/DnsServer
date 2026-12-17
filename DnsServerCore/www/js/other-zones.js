@@ -1,6 +1,6 @@
 ﻿/*
 Technitium DNS Server
-Copyright (C) 2022  Shreyas Zare (shreyas@technitium.com)
+Copyright (C) 2026  Shreyas Zare (shreyas@technitium.com)
 
 This program is free software: you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
@@ -17,56 +17,60 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 */
 
-function flushDnsCache(objBtn) {
+function flushDnsCache(objBtn, node) {
     if (!confirm("Are you sure to flush the DNS Server cache?"))
         return;
 
     var btn = $(objBtn);
-    btn.button('loading');
+    btn.button("loading");
 
     HTTPRequest({
-        url: "/api/flushDnsCache?token=" + token,
+        url: "api/cache/flush?node=" + encodeURIComponent(node),
+        token: sessionData.token,
         success: function (responseJSON) {
             $("#lstCachedZones").html("<div class=\"zone\"><a href=\"#\" onclick=\"refreshCachedZonesList(); return false;\"><b>[refresh]</b></a></div>");
             $("#txtCachedZoneViewerTitle").text("<ROOT>");
             $("#btnDeleteCachedZone").hide();
             $("#preCachedZoneViewerBody").hide();
 
-            btn.button('reset');
+            btn.button("reset");
             showAlert("success", "Flushed!", "DNS Server cache was flushed successfully.");
         },
         error: function () {
-            btn.button('reset');
+            btn.button("reset");
         },
         invalidToken: function () {
-            btn.button('reset');
+            btn.button("reset");
             showPageLogin();
         }
     });
 }
 
 function deleteCachedZone() {
-
     var domain = $("#txtCachedZoneViewerTitle").text();
 
     if (!confirm("Are you sure you want to delete the cached zone '" + domain + "' and all its records?"))
         return;
 
-    var btn = $("#btnDeleteCachedZone").button('loading');
+    var node = $("#optCachedZonesClusterNode").val();
+
+    var btn = $("#btnDeleteCachedZone");
+    btn.button("loading");
 
     HTTPRequest({
-        url: "/api/deleteCachedZone?token=" + token + "&domain=" + domain,
+        url: "api/cache/delete?domain=" + encodeURIComponent(domain) + "&node=" + encodeURIComponent(node),
+        token: sessionData.token,
         success: function (responseJSON) {
             refreshCachedZonesList(getParentDomain(domain), "up");
 
-            btn.button('reset');
-            showAlert("success", "Deleted!", "Cached zone was deleted successfully.");
+            btn.button("reset");
+            showAlert("success", "Deleted!", "Cached zone '" + domain + "' was deleted successfully.");
         },
         error: function () {
-            btn.button('reset');
+            btn.button("reset");
         },
         invalidToken: function () {
-            btn.button('reset');
+            btn.button("reset");
             showPageLogin();
         }
     });
@@ -90,10 +94,16 @@ function getParentDomain(domain) {
 }
 
 function refreshCachedZonesList(domain, direction) {
-    if (domain == null)
-        domain = "";
+    if (domain == null) {
+        domain = $("#txtCachedZoneViewerTitle").text();
+
+        if ((domain == null) || (domain == "<ROOT>"))
+            domain = "";
+    }
 
     domain.toLowerCase();
+
+    var node = $("#optCachedZonesClusterNode").val();
 
     var lstCachedZones = $("#lstCachedZones");
     var divCachedZoneViewer = $("#divCachedZoneViewer");
@@ -103,7 +113,8 @@ function refreshCachedZonesList(domain, direction) {
     preCachedZoneViewerBody.hide();
 
     HTTPRequest({
-        url: "/api/listCachedZones?token=" + token + "&domain=" + domain + ((direction == null) ? "" : "&direction=" + direction),
+        url: "api/cache/list?domain=" + encodeURIComponent(domain) + ((direction == null) ? "" : "&direction=" + direction) + "&node=" + encodeURIComponent(node),
+        token: sessionData.token,
         success: function (responseJSON) {
             var newDomain = responseJSON.response.domain;
             var zones = responseJSON.response.zones;
@@ -128,7 +139,11 @@ function refreshCachedZonesList(domain, direction) {
                 $("#btnDeleteCachedZone").hide();
             }
             else {
-                $("#txtCachedZoneViewerTitle").text(newDomain);
+                if (responseJSON.response.domainIdn == null)
+                    $("#txtCachedZoneViewerTitle").text(newDomain);
+                else
+                    $("#txtCachedZoneViewerTitle").text(responseJSON.response.domainIdn);
+
                 $("#btnDeleteCachedZone").show();
             }
 
@@ -144,6 +159,8 @@ function refreshCachedZonesList(domain, direction) {
         },
         error: function () {
             lstCachedZones.html("<div class=\"zone\"><a href=\"#\" onclick=\"refreshCachedZonesList('" + domain + "'); return false;\"><b>[refresh]</b></a></div>");
+
+            divCachedZoneViewer.show();
         },
         objLoaderPlaceholder: lstCachedZones
     });
@@ -154,27 +171,29 @@ function allowZone() {
 
     if ((domain === null) || (domain === "")) {
         showAlert("warning", "Missing!", "Please enter a domain name to allow.");
-        $("#txtAllowZone").focus();
+        $("#txtAllowZone").trigger("focus");
         return;
     }
 
-    var btn = $("#btnAllowZone").button('loading');
+    var btn = $("#btnAllowZone");
+    btn.button("loading");
 
     HTTPRequest({
-        url: "/api/allowZone?token=" + token + "&domain=" + domain,
+        url: "api/allowed/add?domain=" + encodeURIComponent(domain),
+        token: sessionData.token,
         success: function (responseJSON) {
-            refreshAllowedZonesList(domain);
+            refreshAllowedZonesList(domain, null, true);
 
             $("#txtAllowZone").val("");
-            btn.button('reset');
+            btn.button("reset");
 
-            showAlert("success", "Allowed!", "Zone was allowed successfully.");
+            showAlert("success", "Allowed!", "Domain '" + domain + "' was added to Allowed Zone successfully.");
         },
         error: function () {
-            btn.button('reset');
+            btn.button("reset");
         },
         invalidToken: function () {
-            btn.button('reset');
+            btn.button("reset");
             showPageLogin();
         }
     });
@@ -186,21 +205,23 @@ function deleteAllowedZone() {
     if (!confirm("Are you sure you want to delete the allowed zone '" + domain + "'?"))
         return;
 
-    var btn = $("#btnDeleteAllowedZone").button('loading');
+    var btn = $("#btnDeleteAllowedZone");
+    btn.button("loading");
 
     HTTPRequest({
-        url: "/api/deleteAllowedZone?token=" + token + "&domain=" + domain,
+        url: "api/allowed/delete?domain=" + encodeURIComponent(domain),
+        token: sessionData.token,
         success: function (responseJSON) {
-            refreshAllowedZonesList(getParentDomain(domain), "up");
+            refreshAllowedZonesList(getParentDomain(domain), "up", true);
 
-            btn.button('reset');
-            showAlert("success", "Deleted!", "Allowed zone was deleted successfully.");
+            btn.button("reset");
+            showAlert("success", "Deleted!", "Domain '" + domain + "' was deleted from Allowed Zone successfully.");
         },
         error: function () {
-            btn.button('reset');
+            btn.button("reset");
         },
         invalidToken: function () {
-            btn.button('reset');
+            btn.button("reset");
             showPageLogin();
         }
     });
@@ -210,34 +231,42 @@ function flushAllowedZone() {
     if (!confirm("Are you sure you want to flush the entire Allowed zone?"))
         return;
 
-    var btn = $("#btnFlushAllowedZone").button('loading');
+    var btn = $("#btnFlushAllowedZone");
+    btn.button("loading");
 
     HTTPRequest({
-        url: "/api/flushAllowedZone?token=" + token,
+        url: "api/allowed/flush",
+        token: sessionData.token,
         success: function (responseJSON) {
             $("#lstAllowedZones").html("<div class=\"zone\"><a href=\"#\" onclick=\"refreshAllowedZonesList(); return false;\"><b>[refresh]</b></a></div>");
             $("#txtAllowedZoneViewerTitle").text("<ROOT>");
             $("#btnDeleteAllowedZone").hide();
             $("#preAllowedZoneViewerBody").hide();
 
-            btn.button('reset');
+            btn.button("reset");
             showAlert("success", "Flushed!", "Allowed zone was flushed successfully.");
         },
         error: function () {
-            btn.button('reset');
+            btn.button("reset");
         },
         invalidToken: function () {
-            btn.button('reset');
+            btn.button("reset");
             showPageLogin();
         }
     });
 }
 
-function refreshAllowedZonesList(domain, direction) {
-    if (domain == null)
-        domain = "";
+function refreshAllowedZonesList(domain, direction, fromPrimary) {
+    if (domain == null) {
+        domain = $("#txtAllowedZoneViewerTitle").text();
+
+        if ((domain == null) || (domain == "<ROOT>"))
+            domain = "";
+    }
 
     domain.toLowerCase();
+
+    var node = fromPrimary ? getPrimaryClusterNodeName() : "";
 
     var lstAllowedZones = $("#lstAllowedZones");
     var divAllowedZoneViewer = $("#divAllowedZoneViewer");
@@ -247,7 +276,8 @@ function refreshAllowedZonesList(domain, direction) {
     preAllowedZoneViewerBody.hide();
 
     HTTPRequest({
-        url: "/api/listAllowedZones?token=" + token + "&domain=" + domain + ((direction == null) ? "" : "&direction=" + direction),
+        url: "api/allowed/list?domain=" + encodeURIComponent(domain) + ((direction == null) ? "" : "&direction=" + direction) + "&node=" + encodeURIComponent(node),
+        token: sessionData.token,
         success: function (responseJSON) {
             var newDomain = responseJSON.response.domain;
             var zones = responseJSON.response.zones;
@@ -267,10 +297,15 @@ function refreshAllowedZonesList(domain, direction) {
 
             lstAllowedZones.html(list);
 
-            if (newDomain == "")
+            if (newDomain == "") {
                 $("#txtAllowedZoneViewerTitle").text("<ROOT>");
-            else
-                $("#txtAllowedZoneViewerTitle").text(newDomain);
+            }
+            else {
+                if (responseJSON.response.domainIdn == null)
+                    $("#txtAllowedZoneViewerTitle").text(newDomain);
+                else
+                    $("#txtAllowedZoneViewerTitle").text(responseJSON.response.domainIdn);
+            }
 
             if (responseJSON.response.records.length > 0) {
                 preAllowedZoneViewerBody.text(JSON.stringify(responseJSON.response.records, null, 2));
@@ -289,6 +324,8 @@ function refreshAllowedZonesList(domain, direction) {
         },
         error: function () {
             lstAllowedZones.html("<div class=\"zone\"><a href=\"#\" onclick=\"refreshAllowedZonesList('" + domain + "'); return false;\"><b>[refresh]</b></a></div>");
+
+            divAllowedZoneViewer.show();
         },
         objLoaderPlaceholder: lstAllowedZones
     });
@@ -299,27 +336,29 @@ function blockZone() {
 
     if ((domain === null) || (domain === "")) {
         showAlert("warning", "Missing!", "Please enter a domain name to block.");
-        $("#txtBlockZone").focus();
+        $("#txtBlockZone").trigger("focus");
         return;
     }
 
-    var btn = $("#btnBlockZone").button('loading');
+    var btn = $("#btnBlockZone");
+    btn.button("loading");
 
     HTTPRequest({
-        url: "/api/blockZone?token=" + token + "&domain=" + domain,
+        url: "api/blocked/add?domain=" + encodeURIComponent(domain),
+        token: sessionData.token,
         success: function (responseJSON) {
-            refreshBlockedZonesList(domain);
+            refreshBlockedZonesList(domain, null, true);
 
             $("#txtBlockZone").val("");
-            btn.button('reset');
+            btn.button("reset");
 
-            showAlert("success", "Blocked!", "Domain was added to Blocked Zone successfully.");
+            showAlert("success", "Blocked!", "Domain '" + domain + "' was added to Blocked Zone successfully.");
         },
         error: function () {
-            btn.button('reset');
+            btn.button("reset");
         },
         invalidToken: function () {
-            btn.button('reset');
+            btn.button("reset");
             showPageLogin();
         }
     });
@@ -331,21 +370,23 @@ function deleteBlockedZone() {
     if (!confirm("Are you sure you want to delete the blocked zone '" + domain + "'?"))
         return;
 
-    var btn = $("#btnDeleteBlockedZone").button('loading');
+    var btn = $("#btnDeleteBlockedZone");
+    btn.button("loading");
 
     HTTPRequest({
-        url: "/api/deleteBlockedZone?token=" + token + "&domain=" + domain,
+        url: "api/blocked/delete?domain=" + encodeURIComponent(domain),
+        token: sessionData.token,
         success: function (responseJSON) {
-            refreshBlockedZonesList(getParentDomain(domain), "up");
+            refreshBlockedZonesList(getParentDomain(domain), "up", true);
 
-            btn.button('reset');
-            showAlert("success", "Deleted!", "Blocked zone was deleted successfully.");
+            btn.button("reset");
+            showAlert("success", "Deleted!", "Blocked zone '" + domain + "' was deleted successfully.");
         },
         error: function () {
-            btn.button('reset');
+            btn.button("reset");
         },
         invalidToken: function () {
-            btn.button('reset');
+            btn.button("reset");
             showPageLogin();
         }
     });
@@ -355,34 +396,42 @@ function flushBlockedZone() {
     if (!confirm("Are you sure you want to flush the entire Blocked zone?"))
         return;
 
-    var btn = $("#btnFlushBlockedZone").button('loading');
+    var btn = $("#btnFlushBlockedZone");
+    btn.button("loading");
 
     HTTPRequest({
-        url: "/api/flushBlockedZone?token=" + token,
+        url: "api/blocked/flush",
+        token: sessionData.token,
         success: function (responseJSON) {
             $("#lstBlockedZones").html("<div class=\"zone\"><a href=\"#\" onclick=\"refreshBlockedZonesList(); return false;\"><b>[refresh]</b></a></div>");
             $("#txtBlockedZoneViewerTitle").text("<ROOT>");
             $("#btnDeleteBlockedZone").hide();
             $("#preBlockedZoneViewerBody").hide();
 
-            btn.button('reset');
+            btn.button("reset");
             showAlert("success", "Flushed!", "Blocked zone was flushed successfully.");
         },
         error: function () {
-            btn.button('reset');
+            btn.button("reset");
         },
         invalidToken: function () {
-            btn.button('reset');
+            btn.button("reset");
             showPageLogin();
         }
     });
 }
 
-function refreshBlockedZonesList(domain, direction) {
-    if (domain == null)
-        domain = "";
+function refreshBlockedZonesList(domain, direction, fromPrimary) {
+    if (domain == null) {
+        domain = $("#txtBlockedZoneViewerTitle").text();
+
+        if ((domain == null) || (domain == "<ROOT>"))
+            domain = "";
+    }
 
     domain.toLowerCase();
+
+    var node = fromPrimary ? getPrimaryClusterNodeName() : "";
 
     var lstBlockedZones = $("#lstBlockedZones");
     var divBlockedZoneViewer = $("#divBlockedZoneViewer");
@@ -392,7 +441,8 @@ function refreshBlockedZonesList(domain, direction) {
     preBlockedZoneViewerBody.hide();
 
     HTTPRequest({
-        url: "/api/listBlockedZones?token=" + token + "&domain=" + domain + ((direction == null) ? "" : "&direction=" + direction),
+        url: "api/blocked/list?domain=" + encodeURIComponent(domain) + ((direction == null) ? "" : "&direction=" + direction) + "&node=" + encodeURIComponent(node),
+        token: sessionData.token,
         success: function (responseJSON) {
             var newDomain = responseJSON.response.domain;
             var zones = responseJSON.response.zones;
@@ -412,10 +462,15 @@ function refreshBlockedZonesList(domain, direction) {
 
             lstBlockedZones.html(list);
 
-            if (newDomain == "")
+            if (newDomain == "") {
                 $("#txtBlockedZoneViewerTitle").text("<ROOT>");
-            else
-                $("#txtBlockedZoneViewerTitle").text(newDomain);
+            }
+            else {
+                if (responseJSON.response.domainIdn == null)
+                    $("#txtBlockedZoneViewerTitle").text(newDomain);
+                else
+                    $("#txtBlockedZoneViewerTitle").text(responseJSON.response.domainIdn);
+            }
 
             if (responseJSON.response.records.length > 0) {
                 preBlockedZoneViewerBody.text(JSON.stringify(responseJSON.response.records, null, 2));
@@ -434,6 +489,8 @@ function refreshBlockedZonesList(domain, direction) {
         },
         error: function () {
             lstBlockedZones.html("<div class=\"zone\"><a href=\"#\" onclick=\"refreshBlockedZonesList('" + domain + "'); return false;\"><b>[refresh]</b></a></div>");
+
+            divBlockedZoneViewer.show();
         },
         objLoaderPlaceholder: lstBlockedZones
     });
@@ -444,7 +501,7 @@ function resetImportAllowedZonesModal() {
     $("#txtImportAllowedZones").val("");
 
     setTimeout(function () {
-        $("#txtImportAllowedZones").focus();
+        $("#txtImportAllowedZones").trigger("focus");
     }, 1000);
 }
 
@@ -454,36 +511,58 @@ function importAllowedZones() {
 
     if ((allowedZones.length === 0) || (allowedZones === ",")) {
         showAlert("warning", "Missing!", "Please enter allowed zones to import.", divImportAllowedZonesAlert);
-        $("#txtImportAllowedZones").focus();
+        $("#txtImportAllowedZones").trigger("focus");
         return;
     }
 
-    var btn = $("#btnImportAllowedZones").button('loading');
+    var btn = $("#btnImportAllowedZones");
+    btn.button("loading");
 
     HTTPRequest({
-        url: "/api/importAllowedZones?token=" + token,
-        data: "allowedZones=" + allowedZones,
+        url: "api/allowed/import",
+        token: sessionData.token,
+        method: "POST",
+        data: "allowedZones=" + encodeURIComponent(allowedZones),
+        processData: false,
         success: function (responseJSON) {
             $("#modalImportAllowedZones").modal("hide");
-            btn.button('reset');
+            btn.button("reset");
 
-            showAlert("success", "Imported!", "Domain names were imported to allowed zone successfully.");
+            showAlert("success", "Imported!", "Domain names were imported into allowed zone successfully.");
         },
         error: function () {
-            btn.button('reset');
+            btn.button("reset");
         },
         invalidToken: function () {
-            btn.button('reset');
+            btn.button("reset");
             showPageLogin();
         },
         objAlertPlaceholder: divImportAllowedZonesAlert
     });
 }
 
-function exportAllowedZones() {
-    window.open("/api/exportAllowedZones?token=" + token, "_blank");
+function exportAllowedZones(objBtn) {
+    var btn = $(objBtn);
+    btn.button("loading");
 
-    showAlert("success", "Exported!", "Allowed zones were exported successfully.");
+    HTTPRequest({
+        url: "api/user/createSingleUseToken",
+        token: sessionData.token,
+        success: function (responseJSON) {
+            btn.button("reset");
+
+            window.open("api/allowed/export?token=" + responseJSON.response.token, "_blank");
+
+            showAlert("success", "Exported!", "Allowed zones were exported successfully.");
+        },
+        error: function () {
+            btn.button("reset");
+        },
+        invalidToken: function () {
+            btn.button("reset");
+            showPageLogin();
+        }
+    });
 }
 
 function resetImportBlockedZonesModal() {
@@ -491,7 +570,7 @@ function resetImportBlockedZonesModal() {
     $("#txtImportBlockedZones").val("");
 
     setTimeout(function () {
-        $("#txtImportBlockedZones").focus();
+        $("#txtImportBlockedZones").trigger("focus");
     }, 1000);
 }
 
@@ -501,34 +580,154 @@ function importBlockedZones() {
 
     if ((blockedZones.length === 0) || (blockedZones === ",")) {
         showAlert("warning", "Missing!", "Please enter blocked zones to import.", divImportBlockedZonesAlert);
-        $("#txtImportBlockedZones").focus();
+        $("#txtImportBlockedZones").trigger("focus");
         return;
     }
 
-    var btn = $("#btnImportBlockedZones").button('loading');
+    var btn = $("#btnImportBlockedZones");
+    btn.button("loading");
 
     HTTPRequest({
-        url: "/api/importBlockedZones?token=" + token,
-        data: "blockedZones=" + blockedZones,
+        url: "api/blocked/import",
+        token: sessionData.token,
+        method: "POST",
+        data: "blockedZones=" + encodeURIComponent(blockedZones),
+        processData: false,
         success: function (responseJSON) {
             $("#modalImportBlockedZones").modal("hide");
-            btn.button('reset');
+            btn.button("reset");
 
-            showAlert("success", "Imported!", "Domain names were imported to blocked zone successfully.");
+            showAlert("success", "Imported!", "Domain names were imported into blocked zone successfully.");
         },
         error: function () {
-            btn.button('reset');
+            btn.button("reset");
         },
         invalidToken: function () {
-            btn.button('reset');
+            btn.button("reset");
             showPageLogin();
         },
         objAlertPlaceholder: divImportBlockedZonesAlert
     });
 }
 
-function exportBlockedZones() {
-    window.open("/api/exportBlockedZones?token=" + token, "_blank");
+function exportBlockedZones(objBtn) {
+    var btn = $(objBtn);
+    btn.button("loading");
 
-    showAlert("success", "Exported!", "Blocked zones were exported successfully.");
+    HTTPRequest({
+        url: "api/user/createSingleUseToken",
+        token: sessionData.token,
+        success: function (responseJSON) {
+            btn.button("reset");
+
+            window.open("api/blocked/export?token=" + responseJSON.response.token, "_blank");
+
+            showAlert("success", "Exported!", "Blocked zones were exported successfully.");
+        },
+        error: function () {
+            btn.button("reset");
+        },
+        invalidToken: function () {
+            btn.button("reset");
+            showPageLogin();
+        }
+    });
+}
+
+function allowDomain(objMenuItem, btnName, alertPlaceholderName) {
+    var mnuItem = $(objMenuItem);
+
+    var id = mnuItem.attr("data-id");
+    var domain = mnuItem.attr("data-domain");
+
+    var btn = $("#" + btnName + id);
+    var originalBtnHtml = btn.html();
+    btn.prop("disabled", true);
+    btn.html("<img src='/img/loader-small.gif'/>");
+
+    var alertPlaceholder;
+    if (alertPlaceholderName != null)
+        alertPlaceholder = $("#" + alertPlaceholderName);
+
+    HTTPRequest({
+        url: "api/blocked/delete?domain=" + encodeURIComponent(domain),
+        token: sessionData.token,
+        success: function (responseJSON) {
+            HTTPRequest({
+                url: "api/allowed/add?domain=" + encodeURIComponent(domain),
+                token: sessionData.token,
+                success: function (responseJSON) {
+                    btn.prop("disabled", false);
+                    btn.html(originalBtnHtml);
+
+                    showAlert("success", "Allowed!", "Domain '" + domain + "' was added to Allowed Zone successfully.", alertPlaceholder);
+                },
+                error: function () {
+                    btn.prop("disabled", false);
+                    btn.html(originalBtnHtml);
+                },
+                invalidToken: function () {
+                    showPageLogin();
+                },
+                objAlertPlaceholder: alertPlaceholder
+            });
+        },
+        error: function () {
+            btn.prop("disabled", false);
+            btn.html(originalBtnHtml);
+        },
+        invalidToken: function () {
+            showPageLogin();
+        },
+        objAlertPlaceholder: alertPlaceholder
+    });
+}
+
+function blockDomain(objMenuItem, btnName, alertPlaceholderName) {
+    var mnuItem = $(objMenuItem);
+
+    var id = mnuItem.attr("data-id");
+    var domain = mnuItem.attr("data-domain");
+
+    var btn = $("#" + btnName + id);
+    var originalBtnHtml = btn.html();
+    btn.prop("disabled", true);
+    btn.html("<img src='/img/loader-small.gif'/>");
+
+    var alertPlaceholder;
+    if (alertPlaceholderName != null)
+        alertPlaceholder = $("#" + alertPlaceholderName);
+
+    HTTPRequest({
+        url: "api/allowed/delete?domain=" + encodeURIComponent(domain),
+        token: sessionData.token,
+        success: function (responseJSON) {
+            HTTPRequest({
+                url: "api/blocked/add?domain=" + encodeURIComponent(domain),
+                token: sessionData.token,
+                success: function (responseJSON) {
+                    btn.prop("disabled", false);
+                    btn.html(originalBtnHtml);
+
+                    showAlert("success", "Blocked!", "Domain '" + domain + "' was added to Blocked Zone successfully.", alertPlaceholder);
+                },
+                error: function () {
+                    btn.prop("disabled", false);
+                    btn.html(originalBtnHtml);
+                },
+                invalidToken: function () {
+                    showPageLogin();
+                },
+                objAlertPlaceholder: alertPlaceholder
+            });
+        },
+        error: function () {
+            btn.prop("disabled", false);
+            btn.html(originalBtnHtml);
+        },
+        invalidToken: function () {
+            showPageLogin();
+        },
+        objAlertPlaceholder: alertPlaceholder
+    });
 }

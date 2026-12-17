@@ -1,6 +1,6 @@
 ﻿/*
 Technitium DNS Server
-Copyright (C) 2021  Shreyas Zare (shreyas@technitium.com)
+Copyright (C) 2026  Shreyas Zare (shreyas@technitium.com)
 
 This program is free software: you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
@@ -22,7 +22,9 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Net;
+using System.Text.Json;
 using System.Threading;
+using TechnitiumLibrary;
 using TechnitiumLibrary.Net;
 using TechnitiumLibrary.Net.Dns.ResourceRecords;
 
@@ -32,7 +34,7 @@ namespace Failover
     {
         #region variables
 
-        static HealthService _healthService;
+        static HealthService? _healthService;
 
         readonly IDnsServer _dnsServer;
 
@@ -54,7 +56,7 @@ namespace Failover
         {
             _dnsServer = dnsServer;
 
-            _maintenanceTimer = new Timer(delegate (object state)
+            _maintenanceTimer = new Timer(delegate (object? state)
             {
                 try
                 {
@@ -62,7 +64,7 @@ namespace Failover
                     {
                         if (healthMonitor.Value.IsExpired())
                         {
-                            if (_healthMonitors.TryRemove(healthMonitor.Key, out HealthMonitor removedMonitor))
+                            if (_healthMonitors.TryRemove(healthMonitor.Key, out HealthMonitor? removedMonitor))
                                 removedMonitor.Dispose();
                         }
                     }
@@ -73,8 +75,12 @@ namespace Failover
                 }
                 finally
                 {
-                    if (!_disposed)
-                        _maintenanceTimer.Change(MAINTENANCE_TIMER_INTERVAL, Timeout.Infinite);
+                    try
+                    {
+                        _maintenanceTimer?.Change(MAINTENANCE_TIMER_INTERVAL, Timeout.Infinite);
+                    }
+                    catch (ObjectDisposedException)
+                    { }
                 }
             }, null, Timeout.Infinite, Timeout.Infinite);
 
@@ -94,6 +100,8 @@ namespace Failover
 
             if (disposing)
             {
+                _maintenanceTimer?.Dispose();
+
                 foreach (KeyValuePair<string, HealthCheck> healthCheck in _healthChecks)
                     healthCheck.Value.Dispose();
 
@@ -140,7 +148,7 @@ namespace Failover
 
         #region private
 
-        private static string GetHealthMonitorKey(IPAddress address, string healthCheck, Uri healthCheckUrl)
+        private static string GetHealthMonitorKey(IPAddress address, string healthCheck, Uri? healthCheckUrl)
         {
             //key: health-check|127.0.0.1
             //key: health-check|127.0.0.1|http://example.com/
@@ -151,7 +159,7 @@ namespace Failover
                 return healthCheck + "|" + address.ToString() + "|" + healthCheckUrl.AbsoluteUri;
         }
 
-        private static string GetHealthMonitorKey(string domain, DnsResourceRecordType type, string healthCheck, Uri healthCheckUrl)
+        private static string GetHealthMonitorKey(string domain, DnsResourceRecordType type, string healthCheck, Uri? healthCheckUrl)
         {
             //key: health-check|example.com|A
             //key: health-check|example.com|AAAA|http://example.com/
@@ -166,9 +174,9 @@ namespace Failover
         {
             foreach (KeyValuePair<string, HealthMonitor> healthMonitor in _healthMonitors)
             {
-                if (healthMonitor.Key.StartsWith(healthCheck + "|"))
+                if (healthMonitor.Key.StartsWith(healthCheck + "|", StringComparison.Ordinal))
                 {
-                    if (_healthMonitors.TryRemove(healthMonitor.Key, out HealthMonitor removedMonitor))
+                    if (_healthMonitors.TryRemove(healthMonitor.Key, out HealthMonitor? removedMonitor))
                         removedMonitor.Dispose();
                 }
             }
@@ -178,21 +186,21 @@ namespace Failover
 
         #region public
 
-        public void Initialize(dynamic jsonConfig)
+        public void Initialize(string config)
         {
+            using JsonDocument jsonDocument = JsonDocument.Parse(config, Address._jsonParseOptions);
+            JsonElement jsonConfig = jsonDocument.RootElement;
+
             //email alerts
             {
+                JsonElement jsonEmailAlerts = jsonConfig.GetProperty("emailAlerts");
+
                 //add or update email alerts
-                foreach (dynamic jsonEmailAlert in jsonConfig.emailAlerts)
+                foreach (JsonElement jsonEmailAlert in jsonEmailAlerts.EnumerateArray())
                 {
-                    string name;
+                    string name = jsonEmailAlert.GetPropertyValue("name", "default");
 
-                    if (jsonEmailAlert.name is null)
-                        name = "default";
-                    else
-                        name = jsonEmailAlert.name.Value;
-
-                    if (_emailAlerts.TryGetValue(name, out EmailAlert existingEmailAlert))
+                    if (_emailAlerts.TryGetValue(name, out EmailAlert? existingEmailAlert))
                     {
                         //update
                         existingEmailAlert.Reload(jsonEmailAlert);
@@ -201,7 +209,6 @@ namespace Failover
                     {
                         //add
                         EmailAlert emailAlert = new EmailAlert(this, jsonEmailAlert);
-
                         _emailAlerts.TryAdd(emailAlert.Name, emailAlert);
                     }
                 }
@@ -211,15 +218,9 @@ namespace Failover
                 {
                     bool emailAlertExists = false;
 
-                    foreach (dynamic jsonEmailAlert in jsonConfig.emailAlerts)
+                    foreach (JsonElement jsonEmailAlert in jsonEmailAlerts.EnumerateArray())
                     {
-                        string name;
-
-                        if (jsonEmailAlert.name is null)
-                            name = "default";
-                        else
-                            name = jsonEmailAlert.name.Value;
-
+                        string name = jsonEmailAlert.GetPropertyValue("name", "default");
                         if (name == emailAlert.Key)
                         {
                             emailAlertExists = true;
@@ -229,7 +230,7 @@ namespace Failover
 
                     if (!emailAlertExists)
                     {
-                        if (_emailAlerts.TryRemove(emailAlert.Key, out EmailAlert removedEmailAlert))
+                        if (_emailAlerts.TryRemove(emailAlert.Key, out EmailAlert? removedEmailAlert))
                             removedEmailAlert.Dispose();
                     }
                 }
@@ -237,17 +238,14 @@ namespace Failover
 
             //web hooks
             {
+                JsonElement jsonWebHooks = jsonConfig.GetProperty("webHooks");
+
                 //add or update email alerts
-                foreach (dynamic jsonWebHook in jsonConfig.webHooks)
+                foreach (JsonElement jsonWebHook in jsonWebHooks.EnumerateArray())
                 {
-                    string name;
+                    string name = jsonWebHook.GetPropertyValue("name", "default");
 
-                    if (jsonWebHook.name is null)
-                        name = "default";
-                    else
-                        name = jsonWebHook.name.Value;
-
-                    if (_webHooks.TryGetValue(name, out WebHook existingWebHook))
+                    if (_webHooks.TryGetValue(name, out WebHook? existingWebHook))
                     {
                         //update
                         existingWebHook.Reload(jsonWebHook);
@@ -256,7 +254,6 @@ namespace Failover
                     {
                         //add
                         WebHook webHook = new WebHook(this, jsonWebHook);
-
                         _webHooks.TryAdd(webHook.Name, webHook);
                     }
                 }
@@ -266,15 +263,9 @@ namespace Failover
                 {
                     bool webHookExists = false;
 
-                    foreach (dynamic jsonWebHook in jsonConfig.webHooks)
+                    foreach (JsonElement jsonWebHook in jsonWebHooks.EnumerateArray())
                     {
-                        string name;
-
-                        if (jsonWebHook.name is null)
-                            name = "default";
-                        else
-                            name = jsonWebHook.name.Value;
-
+                        string name = jsonWebHook.GetPropertyValue("name", "default");
                         if (name == webHook.Key)
                         {
                             webHookExists = true;
@@ -284,7 +275,7 @@ namespace Failover
 
                     if (!webHookExists)
                     {
-                        if (_webHooks.TryRemove(webHook.Key, out WebHook removedWebHook))
+                        if (_webHooks.TryRemove(webHook.Key, out WebHook? removedWebHook))
                             removedWebHook.Dispose();
                     }
                 }
@@ -292,17 +283,14 @@ namespace Failover
 
             //health checks
             {
+                JsonElement jsonHealthChecks = jsonConfig.GetProperty("healthChecks");
+
                 //add or update health checks
-                foreach (dynamic jsonHealthCheck in jsonConfig.healthChecks)
+                foreach (JsonElement jsonHealthCheck in jsonHealthChecks.EnumerateArray())
                 {
-                    string name;
+                    string name = jsonHealthCheck.GetPropertyValue("name", "default");
 
-                    if (jsonHealthCheck.name is null)
-                        name = "default";
-                    else
-                        name = jsonHealthCheck.name.Value;
-
-                    if (_healthChecks.TryGetValue(name, out HealthCheck existingHealthCheck))
+                    if (_healthChecks.TryGetValue(name, out HealthCheck? existingHealthCheck))
                     {
                         //update
                         existingHealthCheck.Reload(jsonHealthCheck);
@@ -311,7 +299,6 @@ namespace Failover
                     {
                         //add
                         HealthCheck healthCheck = new HealthCheck(this, jsonHealthCheck);
-
                         _healthChecks.TryAdd(healthCheck.Name, healthCheck);
                     }
                 }
@@ -321,15 +308,9 @@ namespace Failover
                 {
                     bool healthCheckExists = false;
 
-                    foreach (dynamic jsonHealthCheck in jsonConfig.healthChecks)
+                    foreach (JsonElement jsonHealthCheck in jsonHealthChecks.EnumerateArray())
                     {
-                        string name;
-
-                        if (jsonHealthCheck.name is null)
-                            name = "default";
-                        else
-                            name = jsonHealthCheck.name.Value;
-
+                        string name = jsonHealthCheck.GetPropertyValue("name", "default");
                         if (name == healthCheck.Key)
                         {
                             healthCheckExists = true;
@@ -339,7 +320,7 @@ namespace Failover
 
                     if (!healthCheckExists)
                     {
-                        if (_healthChecks.TryRemove(healthCheck.Key, out HealthCheck removedHealthCheck))
+                        if (_healthChecks.TryRemove(healthCheck.Key, out HealthCheck? removedHealthCheck))
                         {
                             //remove health monitors using this health check
                             RemoveHealthMonitor(healthCheck.Key);
@@ -353,26 +334,50 @@ namespace Failover
             //under maintenance networks
             _underMaintenance.Clear();
 
-            if (jsonConfig.underMaintenance is not null)
+            if (jsonConfig.TryGetProperty("underMaintenance", out JsonElement jsonUnderMaintenance))
             {
-                foreach (dynamic jsonNetwork in jsonConfig.underMaintenance)
+                foreach (JsonElement jsonNetwork in jsonUnderMaintenance.EnumerateArray())
                 {
-                    string network = jsonNetwork.network.Value;
-                    bool enable = jsonNetwork.enable.Value;
+                    string network = jsonNetwork.GetProperty("network").ToString();
+                    bool enabled;
 
-                    _underMaintenance.TryAdd(NetworkAddress.Parse(network), enable);
+                    if (jsonNetwork.TryGetProperty("enabled", out JsonElement jsonEnabled))
+                        enabled = jsonEnabled.GetBoolean();
+                    else if (jsonNetwork.TryGetProperty("enable", out JsonElement jsonEnable))
+                        enabled = jsonEnable.GetBoolean();
+                    else
+                        enabled = true;
+
+                    NetworkAddress umNetwork = NetworkAddress.Parse(network);
+
+                    if (_underMaintenance.TryAdd(umNetwork, enabled))
+                    {
+                        if (enabled)
+                        {
+                            foreach (KeyValuePair<string, HealthMonitor> healthMonitor in _healthMonitors)
+                            {
+                                HealthMonitor monitor = healthMonitor.Value;
+
+                                if (monitor.Address is null)
+                                    continue;
+
+                                if (umNetwork.Contains(monitor.Address))
+                                    monitor.SetUnderMaintenance();
+                            }
+                        }
+                    }
                 }
             }
         }
 
-        public HealthCheckResponse QueryStatus(IPAddress address, string healthCheck, Uri healthCheckUrl, bool tryAdd)
+        public HealthCheckResponse QueryStatus(IPAddress address, string healthCheck, Uri? healthCheckUrl, bool tryAdd)
         {
             string healthMonitorKey = GetHealthMonitorKey(address, healthCheck, healthCheckUrl);
 
-            if (_healthMonitors.TryGetValue(healthMonitorKey, out HealthMonitor monitor))
+            if (_healthMonitors.TryGetValue(healthMonitorKey, out HealthMonitor? monitor))
                 return monitor.LastHealthCheckResponse;
 
-            if (_healthChecks.TryGetValue(healthCheck, out HealthCheck existingHealthCheck))
+            if (_healthChecks.TryGetValue(healthCheck, out HealthCheck? existingHealthCheck))
             {
                 if (tryAdd)
                 {
@@ -390,16 +395,16 @@ namespace Failover
             }
         }
 
-        public HealthCheckResponse QueryStatus(string domain, DnsResourceRecordType type, string healthCheck, Uri healthCheckUrl, bool tryAdd)
+        public HealthCheckResponse QueryStatus(string domain, DnsResourceRecordType type, string healthCheck, Uri? healthCheckUrl, bool tryAdd)
         {
-            domain = domain.ToLower();
+            domain = domain.ToLowerInvariant();
 
             string healthMonitorKey = GetHealthMonitorKey(domain, type, healthCheck, healthCheckUrl);
 
-            if (_healthMonitors.TryGetValue(healthMonitorKey, out HealthMonitor monitor))
+            if (_healthMonitors.TryGetValue(healthMonitorKey, out HealthMonitor? monitor))
                 return monitor.LastHealthCheckResponse;
 
-            if (_healthChecks.TryGetValue(healthCheck, out HealthCheck existingHealthCheck))
+            if (_healthChecks.TryGetValue(healthCheck, out HealthCheck? existingHealthCheck))
             {
                 if (tryAdd)
                 {
@@ -421,16 +426,16 @@ namespace Failover
 
         #region properties
 
-        public IReadOnlyDictionary<string, HealthCheck> HealthChecks
+        public ConcurrentDictionary<string, HealthCheck> HealthChecks
         { get { return _healthChecks; } }
 
-        public IReadOnlyDictionary<string, EmailAlert> EmailAlerts
+        public ConcurrentDictionary<string, EmailAlert> EmailAlerts
         { get { return _emailAlerts; } }
 
-        public IReadOnlyDictionary<string, WebHook> WebHooks
+        public ConcurrentDictionary<string, WebHook> WebHooks
         { get { return _webHooks; } }
 
-        public IReadOnlyDictionary<NetworkAddress, bool> UnderMaintenance
+        public ConcurrentDictionary<NetworkAddress, bool> UnderMaintenance
         { get { return _underMaintenance; } }
 
         public IDnsServer DnsServer
