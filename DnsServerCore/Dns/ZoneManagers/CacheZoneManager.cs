@@ -1,6 +1,6 @@
 ﻿/*
 Technitium DNS Server
-Copyright (C) 2022  Shreyas Zare (shreyas@technitium.com)
+Copyright (C) 2026  Shreyas Zare (shreyas@technitium.com)
 
 This program is free software: you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
@@ -22,81 +22,207 @@ using DnsServerCore.Dns.Trees;
 using DnsServerCore.Dns.Zones;
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
+using TechnitiumLibrary.IO;
+using TechnitiumLibrary.Net;
 using TechnitiumLibrary.Net.Dns;
 using TechnitiumLibrary.Net.Dns.EDnsOptions;
 using TechnitiumLibrary.Net.Dns.ResourceRecords;
 
 namespace DnsServerCore.Dns.ZoneManagers
 {
-    public sealed class CacheZoneManager : DnsCache
+    public sealed class CacheZoneManager : DnsCache, IDisposable
     {
         #region variables
 
-        public const uint FAILURE_RECORD_TTL = 60u;
+        public const uint FAILURE_RECORD_TTL = 10u;
         public const uint NEGATIVE_RECORD_TTL = 300u;
         public const uint MINIMUM_RECORD_TTL = 10u;
         public const uint MAXIMUM_RECORD_TTL = 7 * 24 * 60 * 60;
         public const uint SERVE_STALE_TTL = 3 * 24 * 60 * 60; //3 days serve stale ttl as per https://www.rfc-editor.org/rfc/rfc8767.html suggestion
+        public const uint SERVE_STALE_ANSWER_TTL = 30; //as per https://www.rfc-editor.org/rfc/rfc8767.html suggestion
+        public const uint SERVE_STALE_RESET_TTL = 30; //as per https://www.rfc-editor.org/rfc/rfc8767.html suggestion
+
+        const uint SERVE_STALE_MIN_RESET_TTL = 10;
+        const uint SERVE_STALE_MAX_RESET_TTL = 900;
 
         readonly DnsServer _dnsServer;
 
         readonly CacheZoneTree _root = new CacheZoneTree();
 
+        uint _serveStaleResetTtl = SERVE_STALE_RESET_TTL;
         long _maximumEntries;
         long _totalEntries;
+
+        Timer _cacheMaintenanceTimer;
+        readonly Lock _cacheMaintenanceTimerLock = new Lock();
+        const int CACHE_MAINTENANCE_TIMER_INITIAL_INTEVAL = 1 * 60 * 1000;
+        const int CACHE_MAINTENANCE_TIMER_PERIODIC_INTERVAL = 1 * 60 * 1000;
+        const int CACHE_MAINTENANCE_GC_COLLECTION_THRESHOLD = 10000;
 
         #endregion
 
         #region constructor
 
         public CacheZoneManager(DnsServer dnsServer)
-            : base(FAILURE_RECORD_TTL, NEGATIVE_RECORD_TTL, MINIMUM_RECORD_TTL, MAXIMUM_RECORD_TTL, SERVE_STALE_TTL)
+            : base(FAILURE_RECORD_TTL, NEGATIVE_RECORD_TTL, MINIMUM_RECORD_TTL, MAXIMUM_RECORD_TTL, SERVE_STALE_TTL, SERVE_STALE_ANSWER_TTL)
         {
             _dnsServer = dnsServer;
+
+            _cacheMaintenanceTimer = new Timer(CacheMaintenanceTimerCallback, null, CACHE_MAINTENANCE_TIMER_INITIAL_INTEVAL, Timeout.Infinite);
+        }
+
+        #endregion
+
+        #region IDisposable
+
+        bool _disposed;
+
+        public void Dispose()
+        {
+            if (_disposed)
+                return;
+
+            lock (_cacheMaintenanceTimerLock)
+            {
+                if (_cacheMaintenanceTimer is not null)
+                {
+                    _cacheMaintenanceTimer.Dispose();
+                    _cacheMaintenanceTimer = null;
+                }
+            }
+
+            _disposed = true;
+        }
+
+        #endregion
+
+        #region zone file
+
+        public void LoadCacheZoneFile()
+        {
+            string cacheZoneFile = Path.Combine(_dnsServer.ConfigFolder, "cache.bin");
+
+            if (!File.Exists(cacheZoneFile))
+                return;
+
+            _dnsServer.LogManager.Write("Loading DNS Cache from disk...");
+
+            using (FileStream fS = new FileStream(cacheZoneFile, FileMode.Open, FileAccess.Read))
+            {
+                if (Encoding.ASCII.GetString(fS.ReadExactly(2)) != "CZ")
+                    throw new InvalidDataException("CacheZoneManager format is invalid.");
+
+                BinaryReader bR = new BinaryReader(fS);
+
+                int version = bR.ReadByte();
+                switch (version)
+                {
+                    case 1:
+                        int addedEntries = 0;
+
+                        try
+                        {
+                            bool serveStale = _dnsServer.ServeStale;
+
+                            while (bR.BaseStream.Position < bR.BaseStream.Length)
+                            {
+                                CacheZone zone = CacheZone.ReadFrom(bR, serveStale);
+                                if (!zone.IsEmpty)
+                                {
+                                    if (_root.TryAdd(zone.Name, zone))
+                                        addedEntries += zone.TotalEntries;
+                                }
+                            }
+                        }
+                        finally
+                        {
+                            if (addedEntries > 0)
+                                Interlocked.Add(ref _totalEntries, addedEntries);
+                        }
+                        break;
+
+                    default:
+                        throw new InvalidDataException("CacheZoneManager format version not supported: " + version);
+                }
+            }
+
+            _dnsServer.LogManager.Write("DNS Cache was loaded from disk successfully.");
+        }
+
+        public void SaveCacheZoneFile()
+        {
+            _dnsServer.LogManager.Write("Saving DNS Cache to disk...");
+
+            string cacheZoneFile = Path.Combine(_dnsServer.ConfigFolder, "cache.bin");
+
+            using (FileStream fS = new FileStream(cacheZoneFile, FileMode.Create, FileAccess.Write))
+            {
+                BinaryWriter bW = new BinaryWriter(fS);
+
+                bW.Write(Encoding.ASCII.GetBytes("CZ")); //format
+                bW.Write((byte)1); //version
+
+                foreach (CacheZone zone in _root)
+                    zone.WriteTo(bW);
+            }
+
+            _dnsServer.LogManager.Write("DNS Cache was saved to disk successfully.");
+        }
+
+        public void DeleteCacheZoneFile()
+        {
+            string cacheZoneFile = Path.Combine(_dnsServer.ConfigFolder, "cache.bin");
+
+            if (File.Exists(cacheZoneFile))
+                File.Delete(cacheZoneFile);
         }
 
         #endregion
 
         #region protected
 
-        protected override void CacheRecords(IReadOnlyList<DnsResourceRecord> resourceRecords)
+        protected override void CacheRecords(IReadOnlyList<DnsResourceRecord> resourceRecords, NetworkAddress eDnsClientSubnet, DnsDatagramMetadata responseMetadata)
         {
             List<DnsResourceRecord> dnameRecords = null;
 
             //read and set glue records from base class; also collect any DNAME records found
             foreach (DnsResourceRecord resourceRecord in resourceRecords)
             {
-                IReadOnlyList<DnsResourceRecord> glueRecords = GetGlueRecordsFrom(resourceRecord);
-                IReadOnlyList<DnsResourceRecord> rrsigRecords = GetRRSIGRecordsFrom(resourceRecord);
-                IReadOnlyList<DnsResourceRecord> nsecRecords = GetNSECRecordsFrom(resourceRecord);
+                DnsResourceRecordInfo recordInfo = GetRecordInfo(resourceRecord);
 
-                if ((glueRecords is not null) || (rrsigRecords is not null) || (nsecRecords is not null))
+                IReadOnlyList<DnsResourceRecord> glueRecords = recordInfo.GlueRecords;
+                IReadOnlyList<DnsResourceRecord> rrsigRecords = recordInfo.RRSIGRecords;
+                IReadOnlyList<DnsResourceRecord> nsecRecords = recordInfo.NSECRecords;
+
+                CacheRecordInfo rrInfo = resourceRecord.GetCacheRecordInfo();
+
+                rrInfo.GlueRecords = glueRecords;
+                rrInfo.RRSIGRecords = rrsigRecords;
+                rrInfo.NSECRecords = nsecRecords;
+                rrInfo.EDnsClientSubnet = eDnsClientSubnet;
+                rrInfo.ResponseMetadata = responseMetadata;
+
+                if (glueRecords is not null)
                 {
-                    DnsResourceRecordInfo rrInfo = resourceRecord.GetRecordInfo();
-
-                    rrInfo.GlueRecords = glueRecords;
-                    rrInfo.RRSIGRecords = rrsigRecords;
-                    rrInfo.NSECRecords = nsecRecords;
-
-                    if (glueRecords is not null)
+                    foreach (DnsResourceRecord glueRecord in glueRecords)
                     {
-                        foreach (DnsResourceRecord glueRecord in glueRecords)
-                        {
-                            IReadOnlyList<DnsResourceRecord> glueRRSIGRecords = GetRRSIGRecordsFrom(glueRecord);
-                            if (glueRRSIGRecords is not null)
-                                glueRecord.GetRecordInfo().RRSIGRecords = glueRRSIGRecords;
-                        }
+                        IReadOnlyList<DnsResourceRecord> glueRRSIGRecords = GetRecordInfo(glueRecord).RRSIGRecords;
+                        if (glueRRSIGRecords is not null)
+                            glueRecord.GetCacheRecordInfo().RRSIGRecords = glueRRSIGRecords;
                     }
+                }
 
-                    if (nsecRecords is not null)
+                if (nsecRecords is not null)
+                {
+                    foreach (DnsResourceRecord nsecRecord in nsecRecords)
                     {
-                        foreach (DnsResourceRecord nsecRecord in nsecRecords)
-                        {
-                            IReadOnlyList<DnsResourceRecord> nsecRRSIGRecords = GetRRSIGRecordsFrom(nsecRecord);
-                            if (nsecRRSIGRecords is not null)
-                                nsecRecord.GetRecordInfo().RRSIGRecords = nsecRRSIGRecords;
-                        }
+                        IReadOnlyList<DnsResourceRecord> nsecRRSIGRecords = GetRecordInfo(nsecRecord).RRSIGRecords;
+                        if (nsecRRSIGRecords is not null)
+                            nsecRecord.GetCacheRecordInfo().RRSIGRecords = nsecRRSIGRecords;
                     }
                 }
 
@@ -118,7 +244,7 @@ namespace DnsServerCore.Dns.ZoneManagers
                     return new CacheZone(resourceRecord.Name, 1);
                 });
 
-                if (zone.SetRecords(resourceRecord.Type, resourceRecords, _dnsServer.ServeStale))
+                if (zone.SetRecords(resourceRecords, _dnsServer.ServeStale))
                     Interlocked.Increment(ref _totalEntries);
             }
             else
@@ -155,7 +281,7 @@ namespace DnsServerCore.Dns.ZoneManagers
 
                     foreach (KeyValuePair<DnsResourceRecordType, List<DnsResourceRecord>> groupedRecords in groupedByTypeRecords.Value)
                     {
-                        if (zone.SetRecords(groupedRecords.Key, groupedRecords.Value, serveStale))
+                        if (zone.SetRecords(groupedRecords.Value, serveStale))
                             addedEntries++;
                     }
                 }
@@ -169,9 +295,30 @@ namespace DnsServerCore.Dns.ZoneManagers
 
         #region private
 
-        private static IReadOnlyList<DnsResourceRecord> AddDSRecordsTo(CacheZone delegation, bool serveStale, IReadOnlyList<DnsResourceRecord> nsRecords)
+        private void CacheMaintenanceTimerCallback(object state)
         {
-            IReadOnlyList<DnsResourceRecord> records = delegation.QueryRecords(DnsResourceRecordType.DS, serveStale, true);
+            try
+            {
+                int totalRemovedEntries = RemoveExpiredRecords();
+                if (totalRemovedEntries > CACHE_MAINTENANCE_GC_COLLECTION_THRESHOLD)
+                    GC.Collect(2, GCCollectionMode.Optimized, false); //do GC collection to remove old cache data from memory quickly
+            }
+            catch (Exception ex)
+            {
+                _dnsServer.LogManager.Write(ex);
+            }
+            finally
+            {
+                lock (_cacheMaintenanceTimerLock)
+                {
+                    _cacheMaintenanceTimer?.Change(CACHE_MAINTENANCE_TIMER_PERIODIC_INTERVAL, Timeout.Infinite);
+                }
+            }
+        }
+
+        private static IReadOnlyList<DnsResourceRecord> AddDSRecordsTo(CacheZone delegation, bool serveStale, IReadOnlyList<DnsResourceRecord> nsRecords, NetworkAddress eDnsClientSubnet, bool advancedForwardingClientSubnet)
+        {
+            IReadOnlyList<DnsResourceRecord> records = delegation.QueryRecords(DnsResourceRecordType.DS, serveStale, true, eDnsClientSubnet, advancedForwardingClientSubnet);
             if ((records.Count > 0) && (records[0].Type == DnsResourceRecordType.DS))
             {
                 List<DnsResourceRecord> newNSRecords = new List<DnsResourceRecord>(nsRecords.Count + records.Count);
@@ -183,7 +330,7 @@ namespace DnsServerCore.Dns.ZoneManagers
             }
 
             //no DS records found check for NSEC records
-            IReadOnlyList<DnsResourceRecord> nsecRecords = nsRecords[0].GetRecordInfo().NSECRecords;
+            IReadOnlyList<DnsResourceRecord> nsecRecords = nsRecords[0].GetCacheRecordInfo().NSECRecords;
             if (nsecRecords is not null)
             {
                 List<DnsResourceRecord> newNSRecords = new List<DnsResourceRecord>(nsRecords.Count + nsecRecords.Count);
@@ -198,32 +345,95 @@ namespace DnsServerCore.Dns.ZoneManagers
             return nsRecords;
         }
 
-        private void ResolveCNAME(DnsQuestionRecord question, DnsResourceRecord lastCNAME, bool serveStale, List<DnsResourceRecord> answerRecords)
+        private static void AddRRSIGRecords(IReadOnlyList<DnsResourceRecord> answer, out IReadOnlyList<DnsResourceRecord> newAnswer, out IReadOnlyList<DnsResourceRecord> newAuthority)
+        {
+            List<DnsResourceRecord> newAnswerList = new List<DnsResourceRecord>(answer.Count * 2);
+            List<DnsResourceRecord> newAuthorityList = null;
+
+            foreach (DnsResourceRecord record in answer)
+            {
+                if (record.Type == DnsResourceRecordType.RRSIG)
+                    continue; //skip RRSIG to avoid duplicates
+
+                newAnswerList.Add(record);
+
+                CacheRecordInfo rrInfo = record.GetCacheRecordInfo();
+
+                IReadOnlyList<DnsResourceRecord> rrsigRecords = rrInfo.RRSIGRecords;
+                if (rrsigRecords is not null)
+                {
+                    newAnswerList.AddRange(rrsigRecords);
+
+                    foreach (DnsResourceRecord rrsigRecord in rrsigRecords)
+                    {
+                        if (!DnsRRSIGRecordData.IsWildcard(rrsigRecord))
+                            continue;
+
+                        //add NSEC/NSEC3 for the wildcard proof
+                        if (newAuthorityList is null)
+                            newAuthorityList = new List<DnsResourceRecord>(2);
+
+                        IReadOnlyList<DnsResourceRecord> nsecRecords = rrInfo.NSECRecords;
+                        if (nsecRecords is not null)
+                        {
+                            foreach (DnsResourceRecord nsecRecord in nsecRecords)
+                            {
+                                newAuthorityList.Add(nsecRecord);
+
+                                IReadOnlyList<DnsResourceRecord> nsecRRSIGRecords = nsecRecord.GetCacheRecordInfo().RRSIGRecords;
+                                if (nsecRRSIGRecords is not null)
+                                    newAuthorityList.AddRange(nsecRRSIGRecords);
+                            }
+                        }
+                    }
+                }
+            }
+
+            newAnswer = newAnswerList;
+            newAuthority = newAuthorityList;
+        }
+
+        private void ResolveCNAME(DnsQuestionRecord question, DnsResourceRecord lastCNAME, bool serveStale, NetworkAddress eDnsClientSubnet, bool advancedForwardingClientSubnet, List<DnsResourceRecord> answerRecords)
         {
             int queryCount = 0;
 
             do
             {
-                if (!_root.TryGet((lastCNAME.RDATA as DnsCNAMERecordData).Domain, out CacheZone cacheZone))
+                string cnameDomain = (lastCNAME.RDATA as DnsCNAMERecordData).Domain;
+                if (lastCNAME.Name.Equals(cnameDomain, StringComparison.OrdinalIgnoreCase))
+                    break; //loop detected
+
+                if (!_root.TryGet(cnameDomain, out CacheZone cacheZone))
                     break;
 
-                IReadOnlyList<DnsResourceRecord> records = cacheZone.QueryRecords(question.Type, serveStale, true);
+                IReadOnlyList<DnsResourceRecord> records = cacheZone.QueryRecords(question.Type, serveStale, true, eDnsClientSubnet, advancedForwardingClientSubnet);
                 if (records.Count < 1)
                     break;
 
-                answerRecords.AddRange(records);
-
                 DnsResourceRecord lastRR = records[records.Count - 1];
-
                 if (lastRR.Type != DnsResourceRecordType.CNAME)
+                {
+                    answerRecords.AddRange(records);
                     break;
+                }
+
+                foreach (DnsResourceRecord answerRecord in answerRecords)
+                {
+                    if (answerRecord.Type != DnsResourceRecordType.CNAME)
+                        continue;
+
+                    if (answerRecord.RDATA.Equals(lastRR.RDATA))
+                        return; //loop detected
+                }
+
+                answerRecords.AddRange(records);
 
                 lastCNAME = lastRR;
             }
             while (++queryCount < DnsServer.MAX_CNAME_HOPS);
         }
 
-        private bool DoDNAMESubstitution(DnsQuestionRecord question, IReadOnlyList<DnsResourceRecord> answer, bool serveStale, out IReadOnlyList<DnsResourceRecord> newAnswer)
+        private bool DoDNAMESubstitution(DnsQuestionRecord question, IReadOnlyList<DnsResourceRecord> answer, bool serveStale, NetworkAddress eDnsClientSubnet, bool advancedForwardingClientSubnet, out IReadOnlyList<DnsResourceRecord> newAnswer)
         {
             DnsResourceRecord dnameRR = answer[0];
 
@@ -231,7 +441,7 @@ namespace DnsServerCore.Dns.ZoneManagers
 
             if (DnsClient.IsDomainNameValid(result))
             {
-                DnsResourceRecord cnameRR = new DnsResourceRecord(question.Name, DnsResourceRecordType.CNAME, question.Class, dnameRR.TtlValue, new DnsCNAMERecordData(result));
+                DnsResourceRecord cnameRR = new DnsResourceRecord(question.Name, DnsResourceRecordType.CNAME, question.Class, dnameRR.TTL, new DnsCNAMERecordData(result));
 
                 List<DnsResourceRecord> list = new List<DnsResourceRecord>(5)
                 {
@@ -239,7 +449,7 @@ namespace DnsServerCore.Dns.ZoneManagers
                     cnameRR
                 };
 
-                ResolveCNAME(question, cnameRR, serveStale, list);
+                ResolveCNAME(question, cnameRR, serveStale, eDnsClientSubnet, advancedForwardingClientSubnet, list);
 
                 newAnswer = list;
                 return true;
@@ -251,7 +461,7 @@ namespace DnsServerCore.Dns.ZoneManagers
             }
         }
 
-        private IReadOnlyList<DnsResourceRecord> GetAdditionalRecords(IReadOnlyList<DnsResourceRecord> refRecords, bool serveStale, bool dnssecOk)
+        private List<DnsResourceRecord> GetAdditionalRecords(IReadOnlyList<DnsResourceRecord> refRecords, bool serveStale, bool dnssecOk, NetworkAddress eDnsClientSubnet, bool advancedForwardingClientSubnet)
         {
             List<DnsResourceRecord> additionalRecords = new List<DnsResourceRecord>();
 
@@ -260,23 +470,44 @@ namespace DnsServerCore.Dns.ZoneManagers
                 switch (refRecord.Type)
                 {
                     case DnsResourceRecordType.NS:
-                        DnsNSRecordData nsRecord = refRecord.RDATA as DnsNSRecordData;
-                        if (nsRecord is not null)
-                            ResolveAdditionalRecords(refRecord, nsRecord.NameServer, serveStale, dnssecOk, additionalRecords);
+                        if (refRecord.RDATA is DnsNSRecordData ns)
+                            ResolveAdditionalRecords(refRecord, ns.NameServer, serveStale, dnssecOk, eDnsClientSubnet, advancedForwardingClientSubnet, additionalRecords);
 
                         break;
 
                     case DnsResourceRecordType.MX:
-                        DnsMXRecordData mxRecord = refRecord.RDATA as DnsMXRecordData;
-                        if (mxRecord is not null)
-                            ResolveAdditionalRecords(refRecord, mxRecord.Exchange, serveStale, dnssecOk, additionalRecords);
+                        if (refRecord.RDATA is DnsMXRecordData mx)
+                            ResolveAdditionalRecords(refRecord, mx.Exchange, serveStale, dnssecOk, eDnsClientSubnet, advancedForwardingClientSubnet, additionalRecords);
 
                         break;
 
                     case DnsResourceRecordType.SRV:
-                        DnsSRVRecordData srvRecord = refRecord.RDATA as DnsSRVRecordData;
-                        if (srvRecord is not null)
-                            ResolveAdditionalRecords(refRecord, srvRecord.Target, serveStale, dnssecOk, additionalRecords);
+                        if (refRecord.RDATA is DnsSRVRecordData srv)
+                            ResolveAdditionalRecords(refRecord, srv.Target, serveStale, dnssecOk, eDnsClientSubnet, advancedForwardingClientSubnet, additionalRecords);
+
+                        break;
+
+                    case DnsResourceRecordType.SVCB:
+                    case DnsResourceRecordType.HTTPS:
+                        if (refRecord.RDATA is DnsSVCBRecordData svcb)
+                        {
+                            string targetName = svcb.TargetName;
+
+                            if (svcb.SvcPriority == 0)
+                            {
+                                //For AliasMode SVCB RRs, a TargetName of "." indicates that the service is not available or does not exist [draft-ietf-dnsop-svcb-https-12]
+                                if ((targetName.Length == 0) || targetName.Equals(refRecord.Name, StringComparison.OrdinalIgnoreCase))
+                                    break;
+                            }
+                            else
+                            {
+                                //For ServiceMode SVCB RRs, if TargetName has the value ".", then the owner name of this record MUST be used as the effective TargetName [draft-ietf-dnsop-svcb-https-12]
+                                if (targetName.Length == 0)
+                                    targetName = refRecord.Name;
+                            }
+
+                            ResolveAdditionalRecords(refRecord, targetName, serveStale, dnssecOk, eDnsClientSubnet, advancedForwardingClientSubnet, additionalRecords);
+                        }
 
                         break;
                 }
@@ -285,10 +516,10 @@ namespace DnsServerCore.Dns.ZoneManagers
             return additionalRecords;
         }
 
-        private void ResolveAdditionalRecords(DnsResourceRecord refRecord, string domain, bool serveStale, bool dnssecOk, List<DnsResourceRecord> additionalRecords)
+        private void ResolveAdditionalRecords(DnsResourceRecord refRecord, string domain, bool serveStale, bool dnssecOk, NetworkAddress eDnsClientSubnet, bool advancedForwardingClientSubnet, List<DnsResourceRecord> additionalRecords)
         {
-            IReadOnlyList<DnsResourceRecord> glueRecords = refRecord.GetGlueRecords();
-            if (glueRecords.Count > 0)
+            IReadOnlyList<DnsResourceRecord> glueRecords = refRecord.GetCacheRecordInfo().GlueRecords;
+            if (glueRecords is not null)
             {
                 bool added = false;
 
@@ -301,7 +532,7 @@ namespace DnsServerCore.Dns.ZoneManagers
 
                         if (dnssecOk)
                         {
-                            IReadOnlyList<DnsResourceRecord> rrsigRecords = glueRecord.GetRecordInfo().RRSIGRecords;
+                            IReadOnlyList<DnsResourceRecord> rrsigRecords = glueRecord.GetCacheRecordInfo().RRSIGRecords;
                             if (rrsigRecords is not null)
                                 additionalRecords.AddRange(rrsigRecords);
                         }
@@ -312,19 +543,94 @@ namespace DnsServerCore.Dns.ZoneManagers
                     return;
             }
 
-            if (_root.TryGet(domain, out CacheZone cacheZone))
+            int count = 0;
+
+            while ((count++ < DnsServer.MAX_CNAME_HOPS) && _root.TryGet(domain, out CacheZone cacheZone))
             {
+                if (((refRecord.Type == DnsResourceRecordType.SVCB) || (refRecord.Type == DnsResourceRecordType.HTTPS)) && ((refRecord.RDATA as DnsSVCBRecordData).SvcPriority == 0))
                 {
-                    IReadOnlyList<DnsResourceRecord> records = cacheZone.QueryRecords(DnsResourceRecordType.A, serveStale, true);
+                    //resolve SVCB/HTTPS for Alias mode refRecord
+                    IReadOnlyList<DnsResourceRecord> records = cacheZone.QueryRecords(refRecord.Type, serveStale, true, eDnsClientSubnet, advancedForwardingClientSubnet);
+                    if ((records.Count > 0) && (records[0].Type == refRecord.Type) && (records[0].RDATA is DnsSVCBRecordData svcb))
+                    {
+                        additionalRecords.AddRange(records);
+
+                        string targetName = svcb.TargetName;
+
+                        if (svcb.SvcPriority == 0)
+                        {
+                            //Alias mode
+                            if ((targetName.Length == 0) || targetName.Equals(records[0].Name, StringComparison.OrdinalIgnoreCase))
+                                break; //For AliasMode SVCB RRs, a TargetName of "." indicates that the service is not available or does not exist [draft-ietf-dnsop-svcb-https-12]
+
+                            foreach (DnsResourceRecord additionalRecord in additionalRecords)
+                            {
+                                if (additionalRecord.Name.Equals(targetName, StringComparison.OrdinalIgnoreCase))
+                                    return; //loop detected
+                            }
+
+                            //continue to resolve SVCB/HTTPS further
+                            domain = targetName;
+                            refRecord = records[0];
+                            continue;
+                        }
+                        else
+                        {
+                            //Service mode
+                            if (targetName.Length > 0)
+                            {
+                                //continue to resolve A/AAAA for target name
+                                domain = targetName;
+                                refRecord = records[0];
+                                continue;
+                            }
+
+                            //resolve A/AAAA below
+                        }
+                    }
+                }
+
+                bool hasA = false;
+                bool hasAAAA = false;
+
+                if ((refRecord.Type == DnsResourceRecordType.SRV) || (refRecord.Type == DnsResourceRecordType.SVCB) || (refRecord.Type == DnsResourceRecordType.HTTPS))
+                {
+                    foreach (DnsResourceRecord additionalRecord in additionalRecords)
+                    {
+                        if (additionalRecord.Name.Equals(domain, StringComparison.OrdinalIgnoreCase))
+                        {
+                            switch (additionalRecord.Type)
+                            {
+                                case DnsResourceRecordType.A:
+                                    hasA = true;
+                                    break;
+
+                                case DnsResourceRecordType.AAAA:
+                                    hasAAAA = true;
+                                    break;
+                            }
+                        }
+
+                        if (hasA && hasAAAA)
+                            break;
+                    }
+                }
+
+                if (!hasA)
+                {
+                    IReadOnlyList<DnsResourceRecord> records = cacheZone.QueryRecords(DnsResourceRecordType.A, serveStale, true, eDnsClientSubnet, advancedForwardingClientSubnet);
                     if ((records.Count > 0) && (records[0].Type == DnsResourceRecordType.A))
                         additionalRecords.AddRange(records);
                 }
 
+                if (!hasAAAA)
                 {
-                    IReadOnlyList<DnsResourceRecord> records = cacheZone.QueryRecords(DnsResourceRecordType.AAAA, serveStale, true);
+                    IReadOnlyList<DnsResourceRecord> records = cacheZone.QueryRecords(DnsResourceRecordType.AAAA, serveStale, true, eDnsClientSubnet, advancedForwardingClientSubnet);
                     if ((records.Count > 0) && (records[0].Type == DnsResourceRecordType.AAAA))
                         additionalRecords.AddRange(records);
                 }
+
+                break;
             }
         }
 
@@ -382,37 +688,68 @@ namespace DnsServerCore.Dns.ZoneManagers
 
         #region public
 
-        public override void RemoveExpiredRecords()
+        public override int RemoveExpiredRecords()
         {
             bool serveStale = _dnsServer.ServeStale;
+            int totalRemovedEntries;
 
             //remove expired records/expired stale records
-            RemoveExpiredRecordsInternal(serveStale, 0);
+            totalRemovedEntries = RemoveExpiredRecordsInternal(serveStale, 0);
 
             if (_maximumEntries < 1)
-                return; //cache limit feature disabled
+                return totalRemovedEntries; //cache limit feature disabled
 
             //find minimum entries to remove
-            long minimumEntriesToRemove = _totalEntries - _maximumEntries;
+            long minimumEntriesToRemove = Volatile.Read(ref _totalEntries) - _maximumEntries;
             if (minimumEntriesToRemove < 1)
-                return; //no need to remove
+                return totalRemovedEntries; //no need to remove
 
-            //remove stale records if they exists
+            //remove stale records if they exist
             if (serveStale)
-                minimumEntriesToRemove -= RemoveExpiredRecordsInternal(false, minimumEntriesToRemove);
+            {
+                int removedEntries = RemoveExpiredRecordsInternal(false, minimumEntriesToRemove);
+
+                totalRemovedEntries += removedEntries;
+                minimumEntriesToRemove -= removedEntries;
+            }
 
             if (minimumEntriesToRemove < 1)
-                return; //task completed
+                return totalRemovedEntries; //task completed
 
             //remove least recently used records
             for (int seconds = 86400; seconds > 0; seconds /= 2)
             {
                 DateTime cutoff = DateTime.UtcNow.AddSeconds(-seconds);
 
-                minimumEntriesToRemove -= RemoveLeastUsedRecordsInternal(cutoff, minimumEntriesToRemove);
+                int removedEntries = RemoveLeastUsedRecordsInternal(cutoff, minimumEntriesToRemove);
+
+                totalRemovedEntries += removedEntries;
+                minimumEntriesToRemove -= removedEntries;
 
                 if (minimumEntriesToRemove < 1)
                     break; //task completed
+            }
+
+            return totalRemovedEntries;
+        }
+
+        public void DeleteEDnsClientSubnetData()
+        {
+            int removedEntries = 0;
+
+            foreach (CacheZone zone in _root)
+            {
+                removedEntries += zone.DeleteEDnsClientSubnetData();
+
+                if (zone.IsEmpty)
+                    _root.TryRemove(zone.Name, out _); //remove empty zone
+            }
+
+            if (removedEntries > 0)
+            {
+                long totalEntries = Interlocked.Add(ref _totalEntries, -removedEntries);
+                if (totalEntries < 0)
+                    Interlocked.Add(ref _totalEntries, -totalEntries);
             }
         }
 
@@ -420,7 +757,7 @@ namespace DnsServerCore.Dns.ZoneManagers
         {
             _root.Clear();
 
-            long totalEntries = _totalEntries;
+            long totalEntries = Volatile.Read(ref _totalEntries);
             totalEntries = Interlocked.Add(ref _totalEntries, -totalEntries);
             if (totalEntries < 0)
                 Interlocked.Add(ref _totalEntries, -totalEntries);
@@ -454,88 +791,184 @@ namespace DnsServerCore.Dns.ZoneManagers
                 zone.ListAllRecords(records);
         }
 
-        public override DnsDatagram QueryClosestDelegation(DnsDatagram request)
+        public DnsDatagram QueryClosestDelegation(DnsDatagram request)
         {
-            _ = _root.FindZone(request.Question[0].Name, out _, out CacheZone delegation);
-            if (delegation is not null)
+            DnsQuestionRecord question = request.Question[0];
+            string domain = question.Name;
+
+            NetworkAddress eDnsClientSubnet = null;
+            bool advancedForwardingClientSubnet = false;
             {
-                //return closest name servers in delegation
-                IReadOnlyList<DnsResourceRecord> closestAuthority = delegation.QueryRecords(DnsResourceRecordType.NS, false, true);
-                if ((closestAuthority.Count > 0) && (closestAuthority[0].Type == DnsResourceRecordType.NS) && (closestAuthority[0].Name.Length > 0)) //dont trust root name servers from cache!
+                EDnsClientSubnetOptionData requestECS = request.GetEDnsClientSubnetOption();
+                if (requestECS is not null)
                 {
-                    if (request.DnssecOk)
-                        closestAuthority = AddDSRecordsTo(delegation, false, closestAuthority);
-
-                    IReadOnlyList<DnsResourceRecord> additional = GetAdditionalRecords(closestAuthority, false, request.DnssecOk);
-
-                    return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, true, false, false, DnsResponseCode.NoError, request.Question, null, closestAuthority, additional);
+                    eDnsClientSubnet = new NetworkAddress(requestECS.Address, requestECS.SourcePrefixLength);
+                    advancedForwardingClientSubnet = requestECS.AdvancedForwardingClientSubnet;
                 }
             }
+
+            if (question.Type == DnsResourceRecordType.DS)
+            {
+                //find parent delegation
+                domain = AuthZoneManager.GetParentZone(question.Name);
+                if (domain is null)
+                    return null; //dont find NS for root
+            }
+
+            do
+            {
+                _ = _root.FindZone(domain, out _, out CacheZone delegation);
+                if (delegation is null)
+                    return null;
+
+                //return closest name servers in delegation
+                IReadOnlyList<DnsResourceRecord> closestAuthority = delegation.QueryRecords(DnsResourceRecordType.PARENT_NS, false, true, eDnsClientSubnet, advancedForwardingClientSubnet);
+                if ((closestAuthority.Count == 0) && (delegation.Name.Length == 0))
+                    closestAuthority = delegation.QueryRecords(DnsResourceRecordType.CHILD_NS, false, true, eDnsClientSubnet, advancedForwardingClientSubnet); //root zone case
+
+                if ((closestAuthority.Count > 0) && (closestAuthority[0].Type == DnsResourceRecordType.NS))
+                {
+                    if (request.DnssecOk)
+                    {
+                        if (closestAuthority[0].DnssecStatus != DnssecStatus.Disabled) //dont return records with disabled status
+                        {
+                            closestAuthority = AddDSRecordsTo(delegation, false, closestAuthority, eDnsClientSubnet, advancedForwardingClientSubnet);
+
+                            IReadOnlyList<DnsResourceRecord> additional = GetAdditionalRecords(closestAuthority, false, true, eDnsClientSubnet, advancedForwardingClientSubnet);
+
+                            return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, true, false, false, DnsResponseCode.NoError, request.Question, null, closestAuthority, additional);
+                        }
+                    }
+                    else
+                    {
+                        IReadOnlyList<DnsResourceRecord> additional = GetAdditionalRecords(closestAuthority, false, false, eDnsClientSubnet, advancedForwardingClientSubnet);
+
+                        return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, true, false, false, DnsResponseCode.NoError, request.Question, null, closestAuthority, additional);
+                    }
+                }
+
+                domain = AuthZoneManager.GetParentZone(delegation.Name);
+            }
+            while (domain is not null);
 
             //no cached delegation found
             return null;
         }
 
-        public override DnsDatagram Query(DnsDatagram request, bool serveStaleAndResetExpiry = false, bool findClosestNameServers = false)
+        public override Task<DnsDatagram> QueryAsync(DnsDatagram request, bool serveStale = false, bool findClosestNameServers = false, bool resetExpiry = false)
+        {
+            return Task.FromResult(Query(request, serveStale, findClosestNameServers, resetExpiry));
+        }
+
+        public DnsDatagram Query(DnsDatagram request, bool serveStale = false, bool findClosestNameServers = false, bool resetExpiry = false)
         {
             DnsQuestionRecord question = request.Question[0];
+
+            NetworkAddress eDnsClientSubnet = null;
+            bool advancedForwardingClientSubnet = false;
+            {
+                EDnsClientSubnetOptionData requestECS = request.GetEDnsClientSubnetOption();
+                if (requestECS is not null)
+                {
+                    eDnsClientSubnet = new NetworkAddress(requestECS.Address, requestECS.SourcePrefixLength);
+                    advancedForwardingClientSubnet = requestECS.AdvancedForwardingClientSubnet;
+                }
+            }
 
             CacheZone zone;
             CacheZone closest = null;
             CacheZone delegation = null;
 
             if (findClosestNameServers)
-            {
                 zone = _root.FindZone(question.Name, out closest, out delegation);
-            }
             else
-            {
-                if (!_root.TryGet(question.Name, out zone))
-                    _ = _root.FindZone(question.Name, out closest, out _); //zone not found; attempt to find closest
-            }
+                _ = _root.TryGet(question.Name, out zone); //TryGet for optimization
+
+            bool dnssecOk = request.DnssecOk && _dnsServer.DnssecValidation;
 
             if (zone is not null)
             {
                 //zone found
-                IReadOnlyList<DnsResourceRecord> answers = zone.QueryRecords(question.Type, serveStaleAndResetExpiry, false);
-                if (answers.Count > 0)
+                IReadOnlyList<DnsResourceRecord> answer = zone.QueryRecords(question.Type, serveStale, false, eDnsClientSubnet, advancedForwardingClientSubnet);
+                if (answer.Count > 0)
                 {
                     //answer found in cache
-                    DnsResourceRecord firstRR = answers[0];
+                    DnsResourceRecord firstRR = answer[0];
 
-                    if (firstRR.RDATA is DnsSpecialCacheRecord dnsSpecialCacheRecord)
+                    if (firstRR.RDATA is DnsSpecialCacheRecordData dnsSpecialCacheRecord)
                     {
-                        IReadOnlyList<EDnsOption> specialOptions = null;
+                        if (dnssecOk)
+                        {
+                            foreach (DnsResourceRecord originalAuthority in dnsSpecialCacheRecord.OriginalAuthority)
+                            {
+                                if (originalAuthority.DnssecStatus == DnssecStatus.Disabled)
+                                    goto beforeFindClosestNameServers; //dont return answer with disabled status
+                            }
+                        }
 
-                        if (serveStaleAndResetExpiry)
+                        if (resetExpiry)
                         {
                             if (firstRR.IsStale)
-                                firstRR.ResetExpiry(30); //reset expiry by 30 seconds so that resolver tries again only after 30 seconds as per draft-ietf-dnsop-serve-stale-04
+                                firstRR.ResetExpiry(_serveStaleResetTtl); //reset expiry by 30 seconds so that resolver tries again only after 30 seconds as per RFC 8767
 
                             if (dnsSpecialCacheRecord.Authority is not null)
                             {
                                 foreach (DnsResourceRecord record in dnsSpecialCacheRecord.Authority)
                                 {
                                     if (record.IsStale)
-                                        record.ResetExpiry(30); //reset expiry by 30 seconds so that resolver tries again only after 30 seconds as per draft-ietf-dnsop-serve-stale-04
+                                        record.ResetExpiry(_serveStaleResetTtl); //reset expiry by 30 seconds so that resolver tries again only after 30 seconds as per RFC 8767
                                 }
-                            }
-
-                            if (dnsSpecialCacheRecord.RCODE == DnsResponseCode.NxDomain)
-                            {
-                                List<EDnsOption> newOptions = new List<EDnsOption>(dnsSpecialCacheRecord.EDnsOptions.Count + 1);
-
-                                newOptions.AddRange(dnsSpecialCacheRecord.EDnsOptions);
-                                newOptions.Add(new EDnsOption(EDnsOptionCode.EXTENDED_DNS_ERROR, new EDnsExtendedDnsErrorOption(EDnsExtendedDnsErrorCode.StaleNxDomainAnswer, null)));
-
-                                specialOptions = newOptions;
                             }
                         }
 
-                        if (specialOptions is null)
-                            specialOptions = dnsSpecialCacheRecord.EDnsOptions;
+                        IReadOnlyList<EDnsOption> specialOptions;
 
-                        if (request.DnssecOk)
+                        if (firstRR.WasExpiryReset || firstRR.IsStale)
+                        {
+                            List<EDnsOption> newOptions = new List<EDnsOption>(dnsSpecialCacheRecord.EDnsOptions.Count + 1);
+
+                            newOptions.AddRange(dnsSpecialCacheRecord.EDnsOptions);
+
+                            if (dnsSpecialCacheRecord.RCODE == DnsResponseCode.NxDomain)
+                                newOptions.Add(new EDnsOption(EDnsOptionCode.EXTENDED_DNS_ERROR, new EDnsExtendedDnsErrorOptionData(EDnsExtendedDnsErrorCode.StaleNxDomainAnswer, firstRR.Name.ToLowerInvariant() + " " + firstRR.Type.ToString() + " " + firstRR.Class.ToString())));
+                            else
+                                newOptions.Add(new EDnsOption(EDnsOptionCode.EXTENDED_DNS_ERROR, new EDnsExtendedDnsErrorOptionData(EDnsExtendedDnsErrorCode.StaleAnswer, firstRR.Name.ToLowerInvariant() + " " + firstRR.Type.ToString() + " " + firstRR.Class.ToString())));
+
+                            specialOptions = newOptions;
+                        }
+                        else
+                        {
+                            specialOptions = dnsSpecialCacheRecord.EDnsOptions;
+                        }
+
+                        if (eDnsClientSubnet is not null)
+                        {
+                            EDnsClientSubnetOptionData requestECS = request.GetEDnsClientSubnetOption(true);
+                            if (requestECS is not null)
+                            {
+                                NetworkAddress recordECS = firstRR.GetCacheRecordInfo().EDnsClientSubnet;
+                                if (recordECS is not null)
+                                {
+                                    EDnsOption[] ecsOption = EDnsClientSubnetOptionData.GetEDnsClientSubnetOption(requestECS.SourcePrefixLength, recordECS.PrefixLength, requestECS.Address);
+
+                                    if ((specialOptions is null) || (specialOptions.Count == 0))
+                                    {
+                                        specialOptions = ecsOption;
+                                    }
+                                    else
+                                    {
+                                        List<EDnsOption> newOptions = new List<EDnsOption>(specialOptions.Count + 1);
+
+                                        newOptions.AddRange(specialOptions);
+                                        newOptions.Add(ecsOption[0]);
+
+                                        specialOptions = newOptions;
+                                    }
+                                }
+                            }
+                        }
+
+                        if (dnssecOk)
                         {
                             bool authenticData;
 
@@ -551,74 +984,45 @@ namespace DnsServerCore.Dns.ZoneManagers
                             }
 
                             if (request.CheckingDisabled)
-                                return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, true, authenticData, request.CheckingDisabled, dnsSpecialCacheRecord.OriginalRCODE, request.Question, dnsSpecialCacheRecord.OriginalAnswer, dnsSpecialCacheRecord.OriginalAuthority, dnsSpecialCacheRecord.Additional, _dnsServer.UdpPayloadSize, EDnsHeaderFlags.DNSSEC_OK, specialOptions);
+                                return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, true, authenticData, true, dnsSpecialCacheRecord.OriginalRCODE, request.Question, dnsSpecialCacheRecord.OriginalAnswer, dnsSpecialCacheRecord.OriginalAuthority, dnsSpecialCacheRecord.OriginalAdditional, _dnsServer.UdpPayloadSize, EDnsHeaderFlags.DNSSEC_OK, specialOptions);
                             else
-                                return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, true, authenticData, request.CheckingDisabled, dnsSpecialCacheRecord.RCODE, request.Question, null, dnsSpecialCacheRecord.Authority, null, _dnsServer.UdpPayloadSize, EDnsHeaderFlags.DNSSEC_OK, specialOptions);
+                                return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, true, authenticData, false, dnsSpecialCacheRecord.RCODE, request.Question, dnsSpecialCacheRecord.Answer, dnsSpecialCacheRecord.Authority, null, _dnsServer.UdpPayloadSize, EDnsHeaderFlags.DNSSEC_OK, specialOptions);
                         }
                         else
                         {
-                            return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, true, false, false, dnsSpecialCacheRecord.RCODE, request.Question, null, dnsSpecialCacheRecord.NoDnssecAuthority, null, request.EDNS is null ? ushort.MinValue : _dnsServer.UdpPayloadSize, EDnsHeaderFlags.None, specialOptions);
+                            if (request.CheckingDisabled)
+                                return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, true, false, true, dnsSpecialCacheRecord.OriginalRCODE, request.Question, dnsSpecialCacheRecord.OriginalNoDnssecAnswer, dnsSpecialCacheRecord.OriginalNoDnssecAuthority, dnsSpecialCacheRecord.OriginalAdditional, request.EDNS is null ? ushort.MinValue : _dnsServer.UdpPayloadSize, EDnsHeaderFlags.None, specialOptions);
+                            else
+                                return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, true, false, false, dnsSpecialCacheRecord.RCODE, request.Question, dnsSpecialCacheRecord.NoDnssecAnswer, dnsSpecialCacheRecord.NoDnssecAuthority, null, request.EDNS is null ? ushort.MinValue : _dnsServer.UdpPayloadSize, EDnsHeaderFlags.None, specialOptions);
                         }
                     }
 
-                    DnsResourceRecord lastRR = answers[answers.Count - 1];
+                    DnsResourceRecord lastRR = answer[answer.Count - 1];
                     if ((lastRR.Type != question.Type) && (lastRR.Type == DnsResourceRecordType.CNAME) && (question.Type != DnsResourceRecordType.ANY))
                     {
-                        List<DnsResourceRecord> newAnswers = new List<DnsResourceRecord>(answers.Count + 3);
-                        newAnswers.AddRange(answers);
+                        List<DnsResourceRecord> newAnswers = new List<DnsResourceRecord>(answer.Count + 3);
+                        newAnswers.AddRange(answer);
 
-                        ResolveCNAME(question, lastRR, serveStaleAndResetExpiry, newAnswers);
+                        ResolveCNAME(question, lastRR, serveStale, eDnsClientSubnet, advancedForwardingClientSubnet, newAnswers);
 
-                        answers = newAnswers;
+                        answer = newAnswers;
                     }
 
                     IReadOnlyList<DnsResourceRecord> authority = null;
                     EDnsHeaderFlags ednsFlags = EDnsHeaderFlags.None;
 
-                    if (request.DnssecOk)
+                    if (dnssecOk)
                     {
-                        //DNSSEC enabled; insert RRSIG records
-                        List<DnsResourceRecord> newAnswers = new List<DnsResourceRecord>(answers.Count * 2);
-                        List<DnsResourceRecord> newAuthority = null;
-
-                        foreach (DnsResourceRecord answer in answers)
+                        //DNSSEC enabled
+                        foreach (DnsResourceRecord record in answer)
                         {
-                            newAnswers.Add(answer);
-
-                            DnsResourceRecordInfo rrInfo = answer.GetRecordInfo();
-
-                            IReadOnlyList<DnsResourceRecord> rrsigRecords = rrInfo.RRSIGRecords;
-                            if (rrsigRecords is not null)
-                            {
-                                newAnswers.AddRange(rrsigRecords);
-
-                                foreach (DnsResourceRecord rrsigRecord in rrsigRecords)
-                                {
-                                    if (!DnsRRSIGRecordData.IsWildcard(rrsigRecord))
-                                        continue;
-
-                                    //add NSEC/NSEC3 for the wildcard proof
-                                    if (newAuthority is null)
-                                        newAuthority = new List<DnsResourceRecord>(2);
-
-                                    IReadOnlyList<DnsResourceRecord> nsecRecords = rrInfo.NSECRecords;
-                                    if (nsecRecords is not null)
-                                    {
-                                        foreach (DnsResourceRecord nsecRecord in nsecRecords)
-                                        {
-                                            newAuthority.Add(nsecRecord);
-
-                                            IReadOnlyList<DnsResourceRecord> nsecRRSIGRecords = nsecRecord.GetRecordInfo().RRSIGRecords;
-                                            if (nsecRRSIGRecords is not null)
-                                                newAuthority.AddRange(nsecRRSIGRecords);
-                                        }
-                                    }
-                                }
-                            }
+                            if (record.DnssecStatus == DnssecStatus.Disabled)
+                                goto beforeFindClosestNameServers; //dont return answer when status is disabled
                         }
 
-                        answers = newAnswers;
-                        authority = newAuthority;
+                        //add RRSIG records
+                        AddRRSIGRecords(answer, out answer, out authority);
+
                         ednsFlags = EDnsHeaderFlags.DNSSEC_OK;
                     }
 
@@ -629,18 +1033,18 @@ namespace DnsServerCore.Dns.ZoneManagers
                         case DnsResourceRecordType.NS:
                         case DnsResourceRecordType.MX:
                         case DnsResourceRecordType.SRV:
-                            additional = GetAdditionalRecords(answers, serveStaleAndResetExpiry, request.DnssecOk);
+                        case DnsResourceRecordType.SVCB:
+                        case DnsResourceRecordType.HTTPS:
+                            additional = GetAdditionalRecords(answer, serveStale, dnssecOk, eDnsClientSubnet, advancedForwardingClientSubnet);
                             break;
                     }
 
-                    EDnsOption[] options = null;
-
-                    if (serveStaleAndResetExpiry)
+                    if (resetExpiry)
                     {
-                        foreach (DnsResourceRecord record in answers)
+                        foreach (DnsResourceRecord record in answer)
                         {
                             if (record.IsStale)
-                                record.ResetExpiry(30); //reset expiry by 30 seconds so that resolver tries again only after 30 seconds as per draft-ietf-dnsop-serve-stale-04
+                                record.ResetExpiry(_serveStaleResetTtl); //reset expiry by 30 seconds so that resolver tries again only after 30 seconds as per RFC 8767
                         }
 
                         if (additional is not null)
@@ -648,38 +1052,120 @@ namespace DnsServerCore.Dns.ZoneManagers
                             foreach (DnsResourceRecord record in additional)
                             {
                                 if (record.IsStale)
-                                    record.ResetExpiry(30); //reset expiry by 30 seconds so that resolver tries again only after 30 seconds as per draft-ietf-dnsop-serve-stale-04
+                                    record.ResetExpiry(_serveStaleResetTtl); //reset expiry by 30 seconds so that resolver tries again only after 30 seconds as per RFC 8767
                             }
                         }
-
-                        options = new EDnsOption[] { new EDnsOption(EDnsOptionCode.EXTENDED_DNS_ERROR, new EDnsExtendedDnsErrorOption(EDnsExtendedDnsErrorCode.StaleAnswer, null)) };
                     }
 
-                    return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, true, answers[0].DnssecStatus == DnssecStatus.Secure, request.CheckingDisabled, DnsResponseCode.NoError, request.Question, answers, authority, additional, request.EDNS is null ? ushort.MinValue : _dnsServer.UdpPayloadSize, ednsFlags, options);
+                    IReadOnlyList<EDnsOption> options = null;
+
+                    foreach (DnsResourceRecord record in answer)
+                    {
+                        if (record.WasExpiryReset || record.IsStale)
+                            options = [new EDnsOption(EDnsOptionCode.EXTENDED_DNS_ERROR, new EDnsExtendedDnsErrorOptionData(EDnsExtendedDnsErrorCode.StaleAnswer, record.Name.ToLowerInvariant() + " " + record.Type.ToString() + " " + record.Class.ToString()))];
+                    }
+
+                    if (eDnsClientSubnet is not null)
+                    {
+                        EDnsClientSubnetOptionData requestECS = request.GetEDnsClientSubnetOption(true);
+                        if (requestECS is not null)
+                        {
+                            NetworkAddress suitableECS = null;
+
+                            foreach (DnsResourceRecord record in answer)
+                            {
+                                NetworkAddress recordECS = record.GetCacheRecordInfo().EDnsClientSubnet;
+                                if (recordECS is not null)
+                                {
+                                    if ((suitableECS is null) || (recordECS.PrefixLength > suitableECS.PrefixLength))
+                                        suitableECS = recordECS;
+                                }
+                            }
+
+                            if (suitableECS is not null)
+                            {
+                                EDnsOption[] ecsOption = EDnsClientSubnetOptionData.GetEDnsClientSubnetOption(requestECS.SourcePrefixLength, suitableECS.PrefixLength, requestECS.Address);
+
+                                if (options is null)
+                                {
+                                    options = ecsOption;
+                                }
+                                else
+                                {
+                                    List<EDnsOption> newOptions = new List<EDnsOption>(options.Count + 1);
+
+                                    newOptions.AddRange(options);
+                                    newOptions.Add(ecsOption[0]);
+
+                                    options = newOptions;
+                                }
+                            }
+                        }
+                    }
+
+                    return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, true, dnssecOk && (answer.Count > 0) && (answer[0].DnssecStatus == DnssecStatus.Secure), request.CheckingDisabled, DnsResponseCode.NoError, request.Question, answer, authority, additional, request.EDNS is null ? ushort.MinValue : _dnsServer.UdpPayloadSize, ednsFlags, options);
                 }
             }
-            else
+
+            //zone or answer not found
+            if (!findClosestNameServers)
+                _ = _root.FindZone(question.Name, out closest, out _); //attempt to find closest since TryGet was used
+
+            //check for DNAME in closest zone
+            if (closest is not null)
             {
-                //zone not found
-                //check for DNAME in closest zone
-                if (closest is not null)
+                IReadOnlyList<DnsResourceRecord> answer = closest.QueryRecords(DnsResourceRecordType.DNAME, serveStale, true, eDnsClientSubnet, advancedForwardingClientSubnet);
+                if ((answer.Count > 0) && (answer[0].Type == DnsResourceRecordType.DNAME))
                 {
-                    IReadOnlyList<DnsResourceRecord> answer = closest.QueryRecords(DnsResourceRecordType.DNAME, serveStaleAndResetExpiry, true);
-                    if ((answer.Count > 0) && (answer[0].Type == DnsResourceRecordType.DNAME))
+                    DnsResponseCode rCode;
+
+                    if (DoDNAMESubstitution(question, answer, serveStale, eDnsClientSubnet, advancedForwardingClientSubnet, out answer))
+                        rCode = DnsResponseCode.NoError;
+                    else
+                        rCode = DnsResponseCode.YXDomain;
+
+                    IReadOnlyList<DnsResourceRecord> authority = null;
+                    EDnsHeaderFlags ednsFlags = EDnsHeaderFlags.None;
+
+                    if (dnssecOk)
                     {
-                        DnsResponseCode rCode;
+                        //DNSSEC enabled
+                        foreach (DnsResourceRecord record in answer)
+                        {
+                            if (record.DnssecStatus == DnssecStatus.Disabled)
+                                goto beforeFindClosestNameServers; //dont return answer when status is disabled
+                        }
 
-                        if (DoDNAMESubstitution(question, answer, serveStaleAndResetExpiry, out answer))
-                            rCode = DnsResponseCode.NoError;
-                        else
-                            rCode = DnsResponseCode.YXDomain;
+                        //add RRSIG records
+                        AddRRSIGRecords(answer, out answer, out authority);
 
-                        return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, true, answer[0].DnssecStatus == DnssecStatus.Secure, request.CheckingDisabled, rCode, request.Question, answer);
+                        ednsFlags = EDnsHeaderFlags.DNSSEC_OK;
                     }
+
+                    if (resetExpiry)
+                    {
+                        foreach (DnsResourceRecord record in answer)
+                        {
+                            if (record.IsStale)
+                                record.ResetExpiry(_serveStaleResetTtl); //reset expiry by 30 seconds so that resolver tries again only after 30 seconds as per RFC 8767
+                        }
+                    }
+
+                    EDnsOption[] options = null;
+
+                    foreach (DnsResourceRecord record in answer)
+                    {
+                        if (record.WasExpiryReset || record.IsStale)
+                            options = [new EDnsOption(EDnsOptionCode.EXTENDED_DNS_ERROR, new EDnsExtendedDnsErrorOptionData(EDnsExtendedDnsErrorCode.StaleAnswer, record.Name.ToLowerInvariant() + " " + record.Type.ToString() + " " + record.Class.ToString()))];
+                    }
+
+                    return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, true, dnssecOk && (answer.Count > 0) && (answer[0].DnssecStatus == DnssecStatus.Secure), request.CheckingDisabled, rCode, request.Question, answer, authority, null, request.EDNS is null ? ushort.MinValue : _dnsServer.UdpPayloadSize, ednsFlags, options);
                 }
             }
 
             //no answer in cache
+        beforeFindClosestNameServers:
+
             //check for closest delegation if any
             if (findClosestNameServers && (delegation is not null))
             {
@@ -696,15 +1182,40 @@ namespace DnsServerCore.Dns.ZoneManagers
                         return null; //no cached delegation found
                 }
 
-                IReadOnlyList<DnsResourceRecord> closestAuthority = delegation.QueryRecords(DnsResourceRecordType.NS, serveStaleAndResetExpiry, true);
-                if ((closestAuthority.Count > 0) && (closestAuthority[0].Type == DnsResourceRecordType.NS) && (closestAuthority[0].Name.Length > 0)) //dont trust root name servers from cache!
+                while (true)
                 {
-                    if (request.DnssecOk)
-                        closestAuthority = AddDSRecordsTo(delegation, serveStaleAndResetExpiry, closestAuthority);
+                    IReadOnlyList<DnsResourceRecord> closestAuthority = delegation.QueryRecords(DnsResourceRecordType.PARENT_NS, serveStale, true, eDnsClientSubnet, advancedForwardingClientSubnet);
+                    if ((closestAuthority.Count == 0) && (delegation.Name.Length == 0))
+                        closestAuthority = delegation.QueryRecords(DnsResourceRecordType.CHILD_NS, serveStale, true, eDnsClientSubnet, advancedForwardingClientSubnet); //root zone case
 
-                    IReadOnlyList<DnsResourceRecord> additional = GetAdditionalRecords(closestAuthority, serveStaleAndResetExpiry, request.DnssecOk);
+                    if ((closestAuthority.Count > 0) && (closestAuthority[0].Type == DnsResourceRecordType.NS))
+                    {
+                        if (dnssecOk)
+                        {
+                            if (closestAuthority[0].DnssecStatus != DnssecStatus.Disabled) //dont return records with disabled status
+                            {
+                                closestAuthority = AddDSRecordsTo(delegation, serveStale, closestAuthority, eDnsClientSubnet, advancedForwardingClientSubnet);
 
-                    return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, true, closestAuthority[0].DnssecStatus == DnssecStatus.Secure, request.CheckingDisabled, DnsResponseCode.NoError, request.Question, null, closestAuthority, additional);
+                                IReadOnlyList<DnsResourceRecord> additional = GetAdditionalRecords(closestAuthority, serveStale, true, eDnsClientSubnet, advancedForwardingClientSubnet);
+
+                                return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, true, closestAuthority[0].DnssecStatus == DnssecStatus.Secure, request.CheckingDisabled, DnsResponseCode.NoError, request.Question, null, closestAuthority, additional);
+                            }
+                        }
+                        else
+                        {
+                            IReadOnlyList<DnsResourceRecord> additional = GetAdditionalRecords(closestAuthority, serveStale, false, eDnsClientSubnet, advancedForwardingClientSubnet);
+
+                            return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, true, false, request.CheckingDisabled, DnsResponseCode.NoError, request.Question, null, closestAuthority, additional);
+                        }
+                    }
+
+                    string domain = AuthZoneManager.GetParentZone(delegation.Name);
+                    if (domain is null)
+                        return null; //dont find NS for root
+
+                    _ = _root.FindZone(domain, out _, out delegation);
+                    if (delegation is null)
+                        return null; //no cached delegation found
                 }
             }
 
@@ -715,6 +1226,18 @@ namespace DnsServerCore.Dns.ZoneManagers
         #endregion
 
         #region properties
+
+        public uint ServeStaleResetTtl
+        {
+            get { return _serveStaleResetTtl; }
+            set
+            {
+                if ((value < SERVE_STALE_MIN_RESET_TTL) || (value > SERVE_STALE_MAX_RESET_TTL))
+                    throw new ArgumentOutOfRangeException(nameof(ServeStaleResetTtl), "Serve stale reset TTL must be between " + SERVE_STALE_MIN_RESET_TTL + " and " + SERVE_STALE_MAX_RESET_TTL + " seconds. Recommended value is 30 seconds.");
+
+                _serveStaleResetTtl = value;
+            }
+        }
 
         public long MaximumEntries
         {

@@ -1,6 +1,6 @@
 ﻿/*
 Technitium DNS Server
-Copyright (C) 2022  Shreyas Zare (shreyas@technitium.com)
+Copyright (C) 2025  Shreyas Zare (shreyas@technitium.com)
 
 This program is free software: you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
@@ -66,7 +66,7 @@ namespace DnsServerCore.Dns.Zones
                     default:
                         foreach (DnsResourceRecord record in records)
                         {
-                            if (record.IsDisabled())
+                            if (record.GetAuthGenericRecordInfo().Disabled)
                                 throw new DnsServerException("Cannot set records: disabling records in a signed zones is not supported.");
                         }
 
@@ -91,10 +91,10 @@ namespace DnsServerCore.Dns.Zones
 
                 default:
                     if (records[0].OriginalTtlValue > _primaryZone.GetZoneSoaExpire())
-                        throw new DnsServerException("Failed to set records: TTL cannot be greater than SOA EXPIRE.");
+                        throw new DnsServerException("Cannot set records: TTL cannot be greater than SOA EXPIRE.");
 
                     if (!TrySetRecords(type, records, out IReadOnlyList<DnsResourceRecord> deletedRecords))
-                        throw new DnsServerException("Failed to set records. Please try again.");
+                        throw new DnsServerException("Cannot set records. Please try again.");
 
                     _primaryZone.CommitAndIncrementSerial(deletedRecords, records);
 
@@ -106,7 +106,7 @@ namespace DnsServerCore.Dns.Zones
             }
         }
 
-        public override void AddRecord(DnsResourceRecord record)
+        public override bool AddRecord(DnsResourceRecord record)
         {
             if (_primaryZone.DnssecStatus != AuthZoneDnssecStatus.Unsigned)
             {
@@ -117,7 +117,7 @@ namespace DnsServerCore.Dns.Zones
                         throw new DnsServerException("The record type is not supported by DNSSEC signed primary zones.");
 
                     default:
-                        if (record.IsDisabled())
+                        if (record.GetAuthGenericRecordInfo().Disabled)
                             throw new DnsServerException("Cannot add record: disabling records in a signed zones is not supported.");
 
                         break;
@@ -138,17 +138,23 @@ namespace DnsServerCore.Dns.Zones
 
                 default:
                     if (record.OriginalTtlValue > _primaryZone.GetZoneSoaExpire())
-                        throw new DnsServerException("Failed to add record: TTL cannot be greater than SOA EXPIRE.");
+                        throw new DnsServerException("Cannot add record: TTL cannot be greater than SOA EXPIRE.");
 
-                    base.AddRecord(record);
+                    AddRecord(record, out IReadOnlyList<DnsResourceRecord> addedRecords, out IReadOnlyList<DnsResourceRecord> deletedRecords);
 
-                    _primaryZone.CommitAndIncrementSerial(null, new DnsResourceRecord[] { record });
+                    if (addedRecords.Count > 0)
+                    {
+                        _primaryZone.CommitAndIncrementSerial(deletedRecords, addedRecords);
 
-                    if (_primaryZone.DnssecStatus != AuthZoneDnssecStatus.Unsigned)
-                        _primaryZone.UpdateDnssecRecordsFor(this, record.Type);
+                        if (_primaryZone.DnssecStatus != AuthZoneDnssecStatus.Unsigned)
+                            _primaryZone.UpdateDnssecRecordsFor(this, record.Type);
 
-                    _primaryZone.TriggerNotify();
-                    break;
+                        _primaryZone.TriggerNotify();
+
+                        return true;
+                    }
+
+                    return false;
             }
         }
 
@@ -194,7 +200,7 @@ namespace DnsServerCore.Dns.Zones
                 default:
                     if (TryDeleteRecord(type, rdata, out DnsResourceRecord deletedRecord))
                     {
-                        _primaryZone.CommitAndIncrementSerial(new DnsResourceRecord[] { deletedRecord });
+                        _primaryZone.CommitAndIncrementSerial([deletedRecord]);
 
                         if (_primaryZone.DnssecStatus != AuthZoneDnssecStatus.Unsigned)
                             _primaryZone.UpdateDnssecRecordsFor(this, type);
@@ -213,7 +219,7 @@ namespace DnsServerCore.Dns.Zones
             switch (oldRecord.Type)
             {
                 case DnsResourceRecordType.SOA:
-                    throw new InvalidOperationException("Cannot update record: use SetRecords() for " + oldRecord.Type.ToString() + " record");
+                    throw new InvalidOperationException("Cannot update record: use SetRecords() for " + oldRecord.Type.ToString() + " record.");
 
                 case DnsResourceRecordType.DNSKEY:
                 case DnsResourceRecordType.RRSIG:
@@ -226,18 +232,22 @@ namespace DnsServerCore.Dns.Zones
                     if (oldRecord.Type != newRecord.Type)
                         throw new InvalidOperationException("Old and new record types do not match.");
 
-                    if ((_primaryZone.DnssecStatus != AuthZoneDnssecStatus.Unsigned) && newRecord.IsDisabled())
+                    if ((_primaryZone.DnssecStatus != AuthZoneDnssecStatus.Unsigned) && newRecord.GetAuthGenericRecordInfo().Disabled)
                         throw new DnsServerException("Cannot update record: disabling records in a signed zones is not supported.");
 
                     if (newRecord.OriginalTtlValue > _primaryZone.GetZoneSoaExpire())
-                        throw new DnsServerException("Failed to update record: TTL cannot be greater than SOA EXPIRE.");
+                        throw new DnsServerException("Cannot update record: TTL cannot be greater than SOA EXPIRE.");
 
                     if (!TryDeleteRecord(oldRecord.Type, oldRecord.RDATA, out DnsResourceRecord deletedRecord))
                         throw new InvalidOperationException("Cannot update record: the record does not exists to be updated.");
 
-                    base.AddRecord(newRecord);
+                    AddRecord(newRecord, out IReadOnlyList<DnsResourceRecord> addedRecords, out IReadOnlyList<DnsResourceRecord> deletedRecords);
 
-                    _primaryZone.CommitAndIncrementSerial(new DnsResourceRecord[] { deletedRecord }, new DnsResourceRecord[] { newRecord });
+                    List<DnsResourceRecord> allDeletedRecords = new List<DnsResourceRecord>(deletedRecords.Count + 1);
+                    allDeletedRecords.Add(deletedRecord);
+                    allDeletedRecords.AddRange(deletedRecords);
+
+                    _primaryZone.CommitAndIncrementSerial(allDeletedRecords, addedRecords);
 
                     if (_primaryZone.DnssecStatus != AuthZoneDnssecStatus.Unsigned)
                         _primaryZone.UpdateDnssecRecordsFor(this, oldRecord.Type);

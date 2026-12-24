@@ -1,6 +1,6 @@
 ﻿/*
 Technitium DNS Server
-Copyright (C) 2022  Shreyas Zare (shreyas@technitium.com)
+Copyright (C) 2026  Shreyas Zare (shreyas@technitium.com)
 
 This program is free software: you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
@@ -47,36 +47,23 @@ namespace DnsServerCore.Dns.Zones
     {
         #region variables
 
-        readonly DnsServer _dnsServer;
-        readonly bool _internal;
-
-        readonly List<DnsResourceRecord> _history; //for IXFR support
-        IReadOnlyDictionary<string, object> _tsigKeyNames;
-
         Dictionary<ushort, DnssecPrivateKey> _dnssecPrivateKeys;
         const uint DNSSEC_SIGNATURE_INCEPTION_OFFSET = 60 * 60;
+
         Timer _dnssecTimer;
         const int DNSSEC_TIMER_INITIAL_INTERVAL = 30000;
-        const int DNSSEC_TIMER_PERIODIC_INTERVAL = 900000;
+        internal const int DNSSEC_TIMER_PERIODIC_INTERVAL = 900000;
+
         DateTime _lastSignatureRefreshCheckedOn;
-        readonly object _dnssecUpdateLock = new object();
+        readonly Lock _dnssecUpdateLock = new Lock();
 
         #endregion
 
         #region constructor
 
         public PrimaryZone(DnsServer dnsServer, AuthZoneInfo zoneInfo)
-            : base(zoneInfo)
+            : base(dnsServer, zoneInfo)
         {
-            _dnsServer = dnsServer;
-
-            if (zoneInfo.ZoneHistory is null)
-                _history = new List<DnsResourceRecord>();
-            else
-                _history = new List<DnsResourceRecord>(zoneInfo.ZoneHistory);
-
-            _tsigKeyNames = zoneInfo.TsigKeyNames;
-
             IReadOnlyCollection<DnssecPrivateKey> dnssecPrivateKeys = zoneInfo.DnssecPrivateKeys;
             if (dnssecPrivateKeys is not null)
             {
@@ -86,47 +73,44 @@ namespace DnsServerCore.Dns.Zones
                     _dnssecPrivateKeys.Add(dnssecPrivateKey.KeyTag, dnssecPrivateKey);
             }
 
-            InitNotify(_dnsServer);
+            InitNotify();
+            InitRecordExpiry();
         }
 
-        public PrimaryZone(DnsServer dnsServer, string name, string primaryNameServer, bool @internal)
-            : base(name)
+        public PrimaryZone(DnsServer dnsServer, string name, bool useSoaSerialDateScheme)
+            : base(dnsServer, name)
         {
-            _dnsServer = dnsServer;
-            _internal = @internal;
+            InitNotify();
+            InitRecordExpiry();
 
-            if (_internal)
-            {
-                _zoneTransfer = AuthZoneTransfer.Deny;
-                _notify = AuthZoneNotify.None;
-            }
+            ZoneTransfer = AuthZoneTransfer.AllowOnlyZoneNameServers;
+            Notify = AuthZoneNotify.ZoneNameServers;
+
+            string rp;
+
+            if (_dnsServer.DefaultResponsiblePerson is null)
+                rp = _name.Length == 0 ? _dnsServer.ResponsiblePerson.Address : "hostadmin@" + _name;
             else
-            {
-                _zoneTransfer = AuthZoneTransfer.AllowOnlyZoneNameServers;
-                _notify = AuthZoneNotify.ZoneNameServers;
+                rp = _dnsServer.DefaultResponsiblePerson.Address;
 
-                _history = new List<DnsResourceRecord>();
+            uint serial = GetNewSerial(0, 0, useSoaSerialDateScheme);
+            DnsSOARecordData soa = new DnsSOARecordData(_dnsServer.ServerDomain, rp, serial, 900, 300, 604800, dnsServer.AuthZoneManager.DefaultSoaRecordTtl);
+            DnsResourceRecord soaRecord = new DnsResourceRecord(_name, DnsResourceRecordType.SOA, DnsClass.IN, soa.Minimum, soa);
+            soaRecord.GetAuthSOARecordInfo().UseSoaSerialDateScheme = useSoaSerialDateScheme;
+            soaRecord.GetAuthSOARecordInfo().LastModified = DateTime.UtcNow;
 
-                InitNotify(_dnsServer);
-            }
+            DnsResourceRecord nsRecord = new DnsResourceRecord(_name, DnsResourceRecordType.NS, DnsClass.IN, dnsServer.AuthZoneManager.DefaultNsRecordTtl, new DnsNSRecordData(soa.PrimaryNameServer));
+            nsRecord.GetAuthNSRecordInfo().LastModified = DateTime.UtcNow;
 
-            DnsSOARecordData soa = new DnsSOARecordData(primaryNameServer, _name.Length == 0 ? "hostadmin@localhost" : "hostadmin@" + _name, 1, 900, 300, 604800, 900);
-
-            _entries[DnsResourceRecordType.SOA] = new DnsResourceRecord[] { new DnsResourceRecord(_name, DnsResourceRecordType.SOA, DnsClass.IN, soa.Minimum, soa) };
-            _entries[DnsResourceRecordType.NS] = new DnsResourceRecord[] { new DnsResourceRecord(_name, DnsResourceRecordType.NS, DnsClass.IN, 3600, new DnsNSRecordData(soa.PrimaryNameServer)) };
+            _entries[DnsResourceRecordType.SOA] = [soaRecord];
+            _entries[DnsResourceRecordType.NS] = [nsRecord];
         }
 
         internal PrimaryZone(DnsServer dnsServer, string name, DnsSOARecordData soa, DnsNSRecordData ns)
-            : base(name)
+            : base(dnsServer, name)
         {
-            _dnsServer = dnsServer;
-            _internal = true;
-
-            _zoneTransfer = AuthZoneTransfer.Deny;
-            _notify = AuthZoneNotify.None;
-
-            _entries[DnsResourceRecordType.SOA] = new DnsResourceRecord[] { new DnsResourceRecord(_name, DnsResourceRecordType.SOA, DnsClass.IN, soa.Minimum, soa) };
-            _entries[DnsResourceRecordType.NS] = new DnsResourceRecord[] { new DnsResourceRecord(_name, DnsResourceRecordType.NS, DnsClass.IN, 3600, ns) };
+            _entries[DnsResourceRecordType.SOA] = [new DnsResourceRecord(_name, DnsResourceRecordType.SOA, DnsClass.IN, soa.Minimum, soa)];
+            _entries[DnsResourceRecordType.NS] = [new DnsResourceRecord(_name, DnsResourceRecordType.NS, DnsClass.IN, dnsServer.AuthZoneManager.DefaultNsRecordTtl, ns)];
         }
 
         #endregion
@@ -172,7 +156,10 @@ namespace DnsServerCore.Dns.Zones
             base.UpdateDnssecStatus();
 
             if (_dnssecStatus != AuthZoneDnssecStatus.Unsigned)
-                _dnssecTimer = new Timer(DnssecTimerCallback, null, DNSSEC_TIMER_INITIAL_INTERVAL, Timeout.Infinite);
+            {
+                if (_dnssecPrivateKeys is not null)
+                    _dnssecTimer = new Timer(DnssecTimerCallback, null, DNSSEC_TIMER_INITIAL_INTERVAL, Timeout.Infinite);
+            }
         }
 
         private async void DnssecTimerCallback(object state)
@@ -204,7 +191,7 @@ namespace DnsServerCore.Dns.Zones
                             switch (privateKey.State)
                             {
                                 case DnssecPrivateKeyState.Published:
-                                    if (DateTime.UtcNow > GetDnsKeyStateReadyOn(privateKey))
+                                    if (DateTime.UtcNow > privateKey.StateTransitionBy)
                                     {
                                         //long enough time for old RRsets to expire from caches
                                         if (kskToReady is null)
@@ -243,18 +230,18 @@ namespace DnsServerCore.Dns.Zones
 
                                 case DnssecPrivateKeyState.Retired:
                                     //KSK needs to be revoked for RFC5011 consideration
-                                    if (kskToRevoke is null)
-                                        kskToRevoke = new List<DnssecPrivateKey>();
+                                    if (DateTime.UtcNow > privateKey.StateTransitionBy)
+                                    {
+                                        //key has been retired for sufficient time
+                                        if (kskToRevoke is null)
+                                            kskToRevoke = new List<DnssecPrivateKey>();
 
-                                    kskToRevoke.Add(privateKey);
+                                        kskToRevoke.Add(privateKey);
+                                    }
                                     break;
 
                                 case DnssecPrivateKeyState.Revoked:
-                                    //rfc7583#section-3.3.4
-                                    //modifiedQueryInterval = MAX(1hr, MIN(15 days, TTLkey / 2)) 
-                                    uint modifiedQueryInterval = Math.Max(3600u, Math.Min(15 * 24 * 60 * 60, GetDnsKeyTtl() / 2));
-
-                                    if (DateTime.UtcNow > privateKey.StateChangedOn.AddSeconds(modifiedQueryInterval))
+                                    if (DateTime.UtcNow > privateKey.StateTransitionBy)
                                     {
                                         //key has been revoked for sufficient time
                                         if (keysToUnpublish is null)
@@ -271,7 +258,7 @@ namespace DnsServerCore.Dns.Zones
                             switch (privateKey.State)
                             {
                                 case DnssecPrivateKeyState.Published:
-                                    if (DateTime.UtcNow > privateKey.StateChangedOn.AddSeconds(GetDnsKeyTtl() + GetPropagationDelay()))
+                                    if (DateTime.UtcNow > privateKey.StateTransitionBy)
                                     {
                                         //long enough time old RRset to expire from caches
                                         privateKey.SetState(DnssecPrivateKeyState.Ready);
@@ -311,7 +298,7 @@ namespace DnsServerCore.Dns.Zones
                                     break;
 
                                 case DnssecPrivateKeyState.Retired:
-                                    if (DateTime.UtcNow > privateKey.StateChangedOn.AddSeconds(GetMaxRRSigTtl() + GetPropagationDelay()))
+                                    if (DateTime.UtcNow > privateKey.StateTransitionBy)
                                     {
                                         //key has been retired for sufficient time
                                         if (keysToUnpublish is null)
@@ -348,16 +335,14 @@ namespace DnsServerCore.Dns.Zones
 
                     saveZone = true;
 
-                    LogManager log = _dnsServer.LogManager;
-                    if (log is not null)
-                        log.Write("The KSK DNSKEYs (" + dnsKeyTags + ") from the primary zone are ready for changing the DS records at the parent zone: " + _name);
+                    _dnsServer.LogManager.Write("The KSK DNSKEYs (" + dnsKeyTags + ") from the primary zone are ready for changing the DS records at the parent zone: " + ToString());
                 }
 
                 if (kskToActivate is not null)
                 {
                     try
                     {
-                        IReadOnlyList<DnssecPrivateKey> kskPrivateKeys = await GetDSPublishedPrivateKeys(kskToActivate);
+                        IReadOnlyList<DnssecPrivateKey> kskPrivateKeys = await GetDSPublishedPrivateKeysAsync(kskToActivate);
                         if (kskPrivateKeys.Count > 0)
                         {
                             string dnsKeyTags = null;
@@ -374,45 +359,25 @@ namespace DnsServerCore.Dns.Zones
 
                             saveZone = true;
 
-                            LogManager log = _dnsServer.LogManager;
-                            if (log is not null)
-                                log.Write("The KSK DNSKEYs (" + dnsKeyTags + ") from the primary zone were activated successfully: " + _name);
+                            _dnsServer.LogManager.Write("The KSK DNSKEYs (" + dnsKeyTags + ") from the primary zone were activated successfully: " + ToString());
                         }
                     }
                     catch (Exception ex)
                     {
-                        LogManager log = _dnsServer.LogManager;
-                        if (log is not null)
-                            log.Write(ex);
+                        _dnsServer.LogManager.Write(ex);
                     }
                 }
 
                 if (kskToRetire is not null)
-                    saveZone = RetireKskDnsKeys(kskToRetire, false);
+                {
+                    if (await RetireKskDnsKeysAsync(kskToRetire, false))
+                        saveZone = true;
+                }
 
                 if (kskToRevoke is not null)
                 {
-                    uint dsTtl = await GetDSTtl();
-                    uint parentSidePropagationDelay = await GetParentSidePropagationDelayAsync();
-
-                    List<DnssecPrivateKey> revokeKskPrivateKeys = null;
-
-                    foreach (DnssecPrivateKey privateKey in kskToRevoke)
-                    {
-                        if (DateTime.UtcNow > privateKey.StateChangedOn.AddSeconds(dsTtl + parentSidePropagationDelay))
-                        {
-                            if (revokeKskPrivateKeys is null)
-                                revokeKskPrivateKeys = new List<DnssecPrivateKey>();
-
-                            revokeKskPrivateKeys.Add(privateKey);
-                        }
-                    }
-
-                    if (revokeKskPrivateKeys is not null)
-                    {
-                        RevokeKskDnsKeys(revokeKskPrivateKeys);
-                        saveZone = true;
-                    }
+                    RevokeKskDnsKeys(kskToRevoke);
+                    saveZone = true;
                 }
 
                 #endregion
@@ -426,7 +391,10 @@ namespace DnsServerCore.Dns.Zones
                 }
 
                 if (zskToRetire is not null)
-                    saveZone = RetireZskDnsKeys(zskToRetire, false);
+                {
+                    if (RetireZskDnsKeys(zskToRetire, false))
+                        saveZone = true;
+                }
 
                 if (zskToRollover is not null)
                 {
@@ -459,9 +427,7 @@ namespace DnsServerCore.Dns.Zones
             }
             catch (Exception ex)
             {
-                LogManager log = _dnsServer.LogManager;
-                if (log is not null)
-                    log.Write(ex);
+                _dnsServer.LogManager.Write(ex);
             }
             finally
             {
@@ -476,141 +442,130 @@ namespace DnsServerCore.Dns.Zones
             }
         }
 
-        public void SignZoneWithRsaNSec(string hashAlgorithm, int kskKeySize, int zskKeySize, uint dnsKeyTtl, ushort zskRolloverDays)
+        public void SignZone(DnssecPrivateKey kskPrivateKey, DnssecPrivateKey zskPrivateKey, uint dnsKeyTtl, bool useNSec3, ushort iterations = 0, byte saltLength = 0)
         {
-            SignZoneWithRsa(hashAlgorithm, kskKeySize, zskKeySize, false, 0, 0, dnsKeyTtl, zskRolloverDays);
+            if (kskPrivateKey.KeyType != DnssecPrivateKeyType.KeySigningKey)
+                throw new ArgumentException("The private key must be a Key Signing Key.", nameof(kskPrivateKey));
+
+            if (zskPrivateKey.KeyType != DnssecPrivateKeyType.ZoneSigningKey)
+                throw new ArgumentException("The private key must be a Zone Signing Key.", nameof(zskPrivateKey));
+
+            byte[] salt = null;
+
+            if (useNSec3)
+            {
+                if (saltLength > 32)
+                    throw new ArgumentOutOfRangeException(nameof(saltLength), "NSEC3 salt length valid range is 0-32");
+
+                if (saltLength > 0)
+                {
+                    salt = new byte[saltLength];
+                    RandomNumberGenerator.Fill(salt);
+                }
+                else
+                {
+                    salt = [];
+                }
+            }
+
+            SignZone([kskPrivateKey, zskPrivateKey], dnsKeyTtl, useNSec3, iterations, salt);
         }
 
-        public void SignZoneWithRsaNSec3(string hashAlgorithm, int kskKeySize, int zskKeySize, ushort iterations, byte saltLength, uint dnsKeyTtl, ushort zskRolloverDays)
+        public void SignZone(IReadOnlyCollection<DnssecPrivateKey> dnssecPrivateKeys, uint dnsKeyTtl, bool useNSec3, ushort iterations = 0, byte[] salt = null)
         {
-            SignZoneWithRsa(hashAlgorithm, kskKeySize, zskKeySize, true, iterations, saltLength, dnsKeyTtl, zskRolloverDays);
-        }
-
-        private void SignZoneWithRsa(string hashAlgorithm, int kskKeySize, int zskKeySize, bool useNSec3, ushort iterations, byte saltLength, uint dnsKeyTtl, ushort zskRolloverDays)
-        {
+            //do validations
             if (_dnssecStatus != AuthZoneDnssecStatus.Unsigned)
                 throw new DnsServerException("Cannot sign zone: the zone is already signed.");
 
-            if (iterations > 50)
-                throw new ArgumentOutOfRangeException(nameof(iterations), "NSEC3 iterations valid range is 0-50");
-
-            if (saltLength > 32)
-                throw new ArgumentOutOfRangeException(nameof(saltLength), "NSEC3 salt length valid range is 0-32");
-
-            //generate private keys
-            DnssecAlgorithm algorithm;
-
-            switch (hashAlgorithm.ToUpper())
+            if (useNSec3)
             {
-                case "MD5":
-                    algorithm = DnssecAlgorithm.RSAMD5;
-                    break;
+                if (iterations > 50)
+                    throw new ArgumentOutOfRangeException(nameof(iterations), "NSEC3 iterations valid range is 0-50");
 
-                case "SHA1":
-                    algorithm = DnssecAlgorithm.RSASHA1;
-                    break;
-
-                case "SHA256":
-                    algorithm = DnssecAlgorithm.RSASHA256;
-                    break;
-
-                case "SHA512":
-                    algorithm = DnssecAlgorithm.RSASHA512;
-                    break;
-
-                default:
-                    throw new NotSupportedException("Hash algorithm is not supported: " + hashAlgorithm);
+                if (salt.Length > 32)
+                    throw new ArgumentOutOfRangeException(nameof(salt), "NSEC3 salt length valid range is 0-32");
             }
 
-            DnssecPrivateKey kskPrivateKey = DnssecPrivateKey.Create(algorithm, DnssecPrivateKeyType.KeySigningKey, kskKeySize);
-            DnssecPrivateKey zskPrivateKey = DnssecPrivateKey.Create(algorithm, DnssecPrivateKeyType.ZoneSigningKey, zskKeySize);
+            bool foundKsk = false;
+            bool foundZsk = false;
 
-            zskPrivateKey.RolloverDays = zskRolloverDays;
-
-            _dnssecPrivateKeys = new Dictionary<ushort, DnssecPrivateKey>(4);
-
-            _dnssecPrivateKeys.Add(kskPrivateKey.KeyTag, kskPrivateKey);
-            _dnssecPrivateKeys.Add(zskPrivateKey.KeyTag, zskPrivateKey);
-
-            //sign zone
-            SignZone(useNSec3, iterations, saltLength, dnsKeyTtl);
-        }
-
-        public void SignZoneWithEcdsaNSec(string curve, uint dnsKeyTtl, ushort zskRolloverDays)
-        {
-            SignZoneWithEcdsa(curve, false, 0, 0, dnsKeyTtl, zskRolloverDays);
-        }
-
-        public void SignZoneWithEcdsaNSec3(string curve, ushort iterations, byte saltLength, uint dnsKeyTtl, ushort zskRolloverDays)
-        {
-            SignZoneWithEcdsa(curve, true, iterations, saltLength, dnsKeyTtl, zskRolloverDays);
-        }
-
-        private void SignZoneWithEcdsa(string curve, bool useNSec3, ushort iterations, byte saltLength, uint dnsKeyTtl, ushort zskRolloverDays)
-        {
-            if (_dnssecStatus != AuthZoneDnssecStatus.Unsigned)
-                throw new DnsServerException("Cannot sign zone: the zone is already signed.");
-
-            if (iterations > 50)
-                throw new ArgumentOutOfRangeException(nameof(iterations), "NSEC3 iterations valid range is 0-50");
-
-            if (saltLength > 32)
-                throw new ArgumentOutOfRangeException(nameof(saltLength), "NSEC3 salt length valid range is 0-32");
-
-            //generate private keys
-            DnssecAlgorithm algorithm;
-
-            switch (curve.ToUpper())
+            foreach (DnssecPrivateKey dnssecPrivateKey in dnssecPrivateKeys)
             {
-                case "P256":
-                    algorithm = DnssecAlgorithm.ECDSAP256SHA256;
-                    break;
+                switch (dnssecPrivateKey.KeyType)
+                {
+                    case DnssecPrivateKeyType.KeySigningKey:
+                        foundKsk = true;
+                        break;
 
-                case "P384":
-                    algorithm = DnssecAlgorithm.ECDSAP384SHA384;
-                    break;
-
-                default:
-                    throw new NotSupportedException("ECDSA curve is not supported: " + curve);
+                    case DnssecPrivateKeyType.ZoneSigningKey:
+                        foundZsk = true;
+                        break;
+                }
             }
 
-            DnssecPrivateKey kskPrivateKey = DnssecPrivateKey.Create(algorithm, DnssecPrivateKeyType.KeySigningKey);
-            DnssecPrivateKey zskPrivateKey = DnssecPrivateKey.Create(algorithm, DnssecPrivateKeyType.ZoneSigningKey);
+            if (!foundKsk)
+                throw new ArgumentException("The private keys must contain at least one Key Signing Key.", nameof(dnssecPrivateKeys));
 
-            zskPrivateKey.RolloverDays = zskRolloverDays;
+            if (!foundZsk)
+                throw new ArgumentException("The private keys must contain at least one Zone Signing Key.", nameof(dnssecPrivateKeys));
 
-            _dnssecPrivateKeys = new Dictionary<ushort, DnssecPrivateKey>(4);
+            //load dnssec private keys
+            _dnssecPrivateKeys = new Dictionary<ushort, DnssecPrivateKey>(dnssecPrivateKeys.Count);
 
-            _dnssecPrivateKeys.Add(kskPrivateKey.KeyTag, kskPrivateKey);
-            _dnssecPrivateKeys.Add(zskPrivateKey.KeyTag, zskPrivateKey);
+            foreach (DnssecPrivateKey dnssecPrivateKey in dnssecPrivateKeys)
+                _dnssecPrivateKeys.Add(dnssecPrivateKey.KeyTag, dnssecPrivateKey);
 
-            //sign zone
-            SignZone(useNSec3, iterations, saltLength, dnsKeyTtl);
-        }
+            //start zone signing
+            List<DnsResourceRecord> addedRecords = new List<DnsResourceRecord>();
+            List<DnsResourceRecord> deletedRecords = new List<DnsResourceRecord>();
 
-        private void SignZone(bool useNSec3, ushort iterations, byte saltLength, uint dnsKeyTtl)
-        {
             try
             {
-                //update private key state
-                foreach (KeyValuePair<ushort, DnssecPrivateKey> privateKeyEntry in _dnssecPrivateKeys)
+                IReadOnlyList<AuthZone> zones = _dnsServer.AuthZoneManager.GetApexZoneWithSubDomainZones(_name);
+
+                //find max record ttl in zone
+                uint maxRecordTtl = 0;
+
+                foreach (AuthZone zone in zones)
                 {
-                    DnssecPrivateKey privateKey = privateKeyEntry.Value;
-
-                    switch (privateKey.KeyType)
+                    foreach (KeyValuePair<DnsResourceRecordType, IReadOnlyList<DnsResourceRecord>> entry in zone.Entries)
                     {
-                        case DnssecPrivateKeyType.KeySigningKey:
-                            privateKey.SetState(DnssecPrivateKeyState.Published);
-                            break;
+                        IReadOnlyList<DnsResourceRecord> rrset = entry.Value;
 
-                        case DnssecPrivateKeyType.ZoneSigningKey:
-                            privateKey.SetState(DnssecPrivateKeyState.Ready);
-                            break;
+                        //find min TTL
+                        uint rrsetTtl = 0;
+
+                        foreach (DnsResourceRecord rr in rrset)
+                        {
+                            if ((rrsetTtl == 0) || (rrsetTtl > rr.OriginalTtlValue))
+                                rrsetTtl = rr.OriginalTtlValue;
+                        }
+
+                        if (rrsetTtl > maxRecordTtl)
+                            maxRecordTtl = rrsetTtl;
                     }
                 }
 
-                List<DnsResourceRecord> addedRecords = new List<DnsResourceRecord>();
-                List<DnsResourceRecord> deletedRecords = new List<DnsResourceRecord>();
+                //update private key state                
+                uint propagationDelay = GetPropagationDelay();
+
+                foreach (KeyValuePair<ushort, DnssecPrivateKey> privateKeyEntry in _dnssecPrivateKeys)
+                {
+                    DnssecPrivateKey privateKey = privateKeyEntry.Value;
+                    if (privateKey.State == DnssecPrivateKeyState.Generated)
+                    {
+                        switch (privateKey.KeyType)
+                        {
+                            case DnssecPrivateKeyType.KeySigningKey:
+                                privateKey.SetState(DnssecPrivateKeyState.Published, maxRecordTtl + propagationDelay);
+                                break;
+
+                            case DnssecPrivateKeyType.ZoneSigningKey:
+                                privateKey.SetState(DnssecPrivateKeyState.Ready);
+                                break;
+                        }
+                    }
+                }
 
                 //add DNSKEYs
                 List<DnsResourceRecord> dnsKeyRecords = new List<DnsResourceRecord>(_dnssecPrivateKeys.Count);
@@ -625,8 +580,6 @@ namespace DnsServerCore.Dns.Zones
                 deletedRecords.AddRange(deletedDnsKeyRecords);
 
                 //sign all RRSets
-                IReadOnlyList<AuthZone> zones = _dnsServer.AuthZoneManager.GetZoneWithSubDomainZones(_name);
-
                 foreach (AuthZone zone in zones)
                 {
                     IReadOnlyList<DnsResourceRecord> newRRSigRecords = zone.SignAllRRSets();
@@ -641,7 +594,7 @@ namespace DnsServerCore.Dns.Zones
 
                 if (useNSec3)
                 {
-                    EnableNSec3(zones, iterations, saltLength);
+                    EnableNSec3(zones, iterations, salt);
                     _dnssecStatus = AuthZoneDnssecStatus.SignedWithNSEC3;
                 }
                 else
@@ -654,11 +607,12 @@ namespace DnsServerCore.Dns.Zones
                 foreach (KeyValuePair<ushort, DnssecPrivateKey> privateKeyEntry in _dnssecPrivateKeys)
                 {
                     DnssecPrivateKey privateKey = privateKeyEntry.Value;
-
                     switch (privateKey.KeyType)
                     {
                         case DnssecPrivateKeyType.ZoneSigningKey:
-                            privateKey.SetState(DnssecPrivateKeyState.Active);
+                            if (privateKey.State == DnssecPrivateKeyState.Ready)
+                                privateKey.SetState(DnssecPrivateKeyState.Active);
+
                             break;
                     }
                 }
@@ -673,6 +627,29 @@ namespace DnsServerCore.Dns.Zones
                 _dnssecStatus = AuthZoneDnssecStatus.Unsigned;
                 _dnssecPrivateKeys = null;
 
+                Dictionary<string, Dictionary<DnsResourceRecordType, List<DnsResourceRecord>>> addedRecordGroups = DnsResourceRecord.GroupRecords(addedRecords);
+
+                foreach (KeyValuePair<string, Dictionary<DnsResourceRecordType, List<DnsResourceRecord>>> addedRecordGroup in addedRecordGroups)
+                {
+                    AuthZone zone = _dnsServer.AuthZoneManager.GetAuthZone(_name, addedRecordGroup.Key);
+
+                    foreach (KeyValuePair<DnsResourceRecordType, List<DnsResourceRecord>> addedRecordEntry in addedRecordGroup.Value)
+                        zone.TryDeleteRecords(addedRecordEntry.Key, addedRecordEntry.Value, out _);
+                }
+
+                Dictionary<string, Dictionary<DnsResourceRecordType, List<DnsResourceRecord>>> deletedRecordGroups = DnsResourceRecord.GroupRecords(deletedRecords);
+
+                foreach (KeyValuePair<string, Dictionary<DnsResourceRecordType, List<DnsResourceRecord>>> deletedRecordGroup in deletedRecordGroups)
+                {
+                    AuthZone zone = _dnsServer.AuthZoneManager.GetAuthZone(_name, deletedRecordGroup.Key);
+
+                    foreach (KeyValuePair<DnsResourceRecordType, List<DnsResourceRecord>> deletedRecordEntry in deletedRecordGroup.Value)
+                    {
+                        foreach (DnsResourceRecord deletedRecord in deletedRecordEntry.Value)
+                            zone.AddRecord(deletedRecord, out _, out _);
+                    }
+                }
+
                 throw;
             }
         }
@@ -683,7 +660,7 @@ namespace DnsServerCore.Dns.Zones
                 throw new DnsServerException("Cannot unsign zone: the is zone not signed.");
 
             List<DnsResourceRecord> deletedRecords = new List<DnsResourceRecord>();
-            IReadOnlyList<AuthZone> zones = _dnsServer.AuthZoneManager.GetZoneWithSubDomainZones(_name);
+            IReadOnlyList<AuthZone> zones = _dnsServer.AuthZoneManager.GetApexZoneWithSubDomainZones(_name);
 
             foreach (AuthZone zone in zones)
             {
@@ -722,7 +699,7 @@ namespace DnsServerCore.Dns.Zones
 
             lock (_dnssecUpdateLock)
             {
-                IReadOnlyList<AuthZone> zones = _dnsServer.AuthZoneManager.GetZoneWithSubDomainZones(_name);
+                IReadOnlyList<AuthZone> zones = _dnsServer.AuthZoneManager.GetApexZoneWithSubDomainZones(_name);
 
                 DisableNSec3(zones);
 
@@ -756,7 +733,7 @@ namespace DnsServerCore.Dns.Zones
 
             lock (_dnssecUpdateLock)
             {
-                IReadOnlyList<AuthZone> zones = _dnsServer.AuthZoneManager.GetZoneWithSubDomainZones(_name);
+                IReadOnlyList<AuthZone> zones = _dnsServer.AuthZoneManager.GetApexZoneWithSubDomainZones(_name);
 
                 DisableNSec(zones);
                 EnableNSec3(zones, iterations, saltLength);
@@ -780,7 +757,7 @@ namespace DnsServerCore.Dns.Zones
 
             lock (_dnssecUpdateLock)
             {
-                IReadOnlyList<AuthZone> zones = _dnsServer.AuthZoneManager.GetZoneWithSubDomainZones(_name);
+                IReadOnlyList<AuthZone> zones = _dnsServer.AuthZoneManager.GetApexZoneWithSubDomainZones(_name);
 
                 DisableNSec3(zones);
 
@@ -803,7 +780,7 @@ namespace DnsServerCore.Dns.Zones
         {
             lock (_dnssecUpdateLock)
             {
-                IReadOnlyList<AuthZone> zones = _dnsServer.AuthZoneManager.GetZoneWithSubDomainZones(_name);
+                IReadOnlyList<AuthZone> zones = _dnsServer.AuthZoneManager.GetApexZoneWithSubDomainZones(_name);
 
                 EnableNSec(zones);
             }
@@ -813,7 +790,7 @@ namespace DnsServerCore.Dns.Zones
         {
             lock (_dnssecUpdateLock)
             {
-                IReadOnlyList<AuthZone> zones = _dnsServer.AuthZoneManager.GetZoneWithSubDomainZones(_name);
+                IReadOnlyList<AuthZone> zones = _dnsServer.AuthZoneManager.GetApexZoneWithSubDomainZones(_name);
 
                 //get non NSEC3 zones
                 List<AuthZone> nonNSec3Zones = new List<AuthZone>(zones.Count);
@@ -829,7 +806,7 @@ namespace DnsServerCore.Dns.Zones
                 IReadOnlyList<DnsResourceRecord> nsec3ParamRecords = GetRecords(DnsResourceRecordType.NSEC3PARAM);
                 DnsNSEC3PARAMRecordData nsec3Param = nsec3ParamRecords[0].RDATA as DnsNSEC3PARAMRecordData;
 
-                EnableNSec3(nonNSec3Zones, nsec3Param.Iterations, nsec3Param.SaltValue);
+                EnableNSec3(nonNSec3Zones, nsec3Param.Iterations, nsec3Param.Salt);
             }
         }
 
@@ -890,12 +867,11 @@ namespace DnsServerCore.Dns.Zones
             if (saltLength > 0)
             {
                 salt = new byte[saltLength];
-                using RandomNumberGenerator rng = RandomNumberGenerator.Create();
-                rng.GetBytes(salt);
+                RandomNumberGenerator.Fill(salt);
             }
             else
             {
-                salt = Array.Empty<byte>();
+                salt = [];
             }
 
             EnableNSec3(zones, iterations, salt);
@@ -917,6 +893,9 @@ namespace DnsServerCore.Dns.Zones
                 partialNSec3Records.Add(zone.GetPartialNSec3Record(_name, ttl, iterations, salt));
 
                 int zoneLabelCount = DnsRRSIGRecordData.GetLabelCount(zone.Name);
+                if (zone.Name.StartsWith("*.", StringComparison.Ordinal))
+                    zoneLabelCount++; //need to consider wildcard label for ENT detection
+
                 if ((zoneLabelCount - apexLabelCount) > 1)
                 {
                     //empty non-terminal (ENT) may exists
@@ -1060,40 +1039,11 @@ namespace DnsServerCore.Dns.Zones
             CommitAndIncrementSerial(deletedRecords);
         }
 
-        public void GenerateAndAddRsaKey(DnssecPrivateKeyType keyType, string hashAlgorithm, int keySize, ushort rolloverDays)
+        public DnssecPrivateKey GenerateAndAddPrivateKey(DnssecPrivateKeyType keyType, DnssecAlgorithm algorithm, ushort rolloverDays, int keySize = -1)
         {
             if (_dnssecStatus == AuthZoneDnssecStatus.Unsigned)
-                throw new DnsServerException("The zone must be signed.");
+                throw new DnsServerException("The primary zone must be signed.");
 
-            DnssecAlgorithm algorithm;
-
-            switch (hashAlgorithm.ToUpper())
-            {
-                case "MD5":
-                    algorithm = DnssecAlgorithm.RSAMD5;
-                    break;
-
-                case "SHA1":
-                    algorithm = DnssecAlgorithm.RSASHA1;
-                    break;
-
-                case "SHA256":
-                    algorithm = DnssecAlgorithm.RSASHA256;
-                    break;
-
-                case "SHA512":
-                    algorithm = DnssecAlgorithm.RSASHA512;
-                    break;
-
-                default:
-                    throw new NotSupportedException("Hash algorithm is not supported: " + hashAlgorithm);
-            }
-
-            GenerateAndAddRsaKey(keyType, algorithm, keySize, rolloverDays);
-        }
-
-        private void GenerateAndAddRsaKey(DnssecPrivateKeyType keyType, DnssecAlgorithm algorithm, int keySize, ushort rolloverDays)
-        {
             int i = 0;
             while (i++ < 5)
             {
@@ -1103,56 +1053,26 @@ namespace DnsServerCore.Dns.Zones
                 lock (_dnssecPrivateKeys)
                 {
                     if (_dnssecPrivateKeys.TryAdd(privateKey.KeyTag, privateKey))
-                        return;
+                        return privateKey;
                 }
             }
 
-            throw new DnsServerException("Failed to add private key: key tag collision.");
+            throw new DnsServerException("Failed to add private key: key tag collision. Please try again.");
         }
 
-        public void GenerateAndAddEcdsaKey(DnssecPrivateKeyType keyType, string curve, ushort rolloverDays)
+        public void AddPrivateKey(DnssecPrivateKey privateKey)
         {
             if (_dnssecStatus == AuthZoneDnssecStatus.Unsigned)
-                throw new DnsServerException("The zone must be signed.");
+                throw new DnsServerException("The primary zone must be signed.");
 
-            DnssecAlgorithm algorithm;
-
-            switch (curve.ToUpper())
+            lock (_dnssecPrivateKeys)
             {
-                case "P256":
-                    algorithm = DnssecAlgorithm.ECDSAP256SHA256;
-                    break;
-
-                case "P384":
-                    algorithm = DnssecAlgorithm.ECDSAP384SHA384;
-                    break;
-
-                default:
-                    throw new NotSupportedException("ECDSA curve is not supported: " + curve);
+                if (!_dnssecPrivateKeys.TryAdd(privateKey.KeyTag, privateKey))
+                    throw new DnsServerException($"Failed to add {(privateKey.KeyType == DnssecPrivateKeyType.KeySigningKey ? "KSK" : "ZSK")} private key: key tag collision. Please generate another private key and try again.");
             }
-
-            GenerateAndAddEcdsaKey(keyType, algorithm, rolloverDays);
         }
 
-        private void GenerateAndAddEcdsaKey(DnssecPrivateKeyType keyType, DnssecAlgorithm algorithm, ushort rolloverDays)
-        {
-            int i = 0;
-            while (i++ < 5)
-            {
-                DnssecPrivateKey privateKey = DnssecPrivateKey.Create(algorithm, keyType);
-                privateKey.RolloverDays = rolloverDays;
-
-                lock (_dnssecPrivateKeys)
-                {
-                    if (_dnssecPrivateKeys.TryAdd(privateKey.KeyTag, privateKey))
-                        return;
-                }
-            }
-
-            throw new DnsServerException("Failed to add private key: key tag collision.");
-        }
-
-        public void UpdatePrivateKey(ushort keyTag, ushort rolloverDays)
+        public DnssecPrivateKey UpdatePrivateKey(ushort keyTag, ushort rolloverDays)
         {
             lock (_dnssecPrivateKeys)
             {
@@ -1160,6 +1080,8 @@ namespace DnsServerCore.Dns.Zones
                     throw new DnsServerException("Cannot update private key: no such private key was found.");
 
                 privateKey.RolloverDays = rolloverDays;
+
+                return privateKey;
             }
         }
 
@@ -1231,8 +1153,10 @@ namespace DnsServerCore.Dns.Zones
             });
 
             //update private key state before signing
+            uint propagationDelay = GetPropagationDelay();
+
             foreach (DnssecPrivateKey privateKey in generatedPrivateKeys)
-                privateKey.SetState(DnssecPrivateKeyState.Published);
+                privateKey.SetState(DnssecPrivateKeyState.Published, dnsKeyTtl + propagationDelay);
 
             List<DnsResourceRecord> addedRecords = new List<DnsResourceRecord>();
             List<DnsResourceRecord> deletedRecords = new List<DnsResourceRecord>();
@@ -1258,7 +1182,7 @@ namespace DnsServerCore.Dns.Zones
             List<DnsResourceRecord> deletedRecords = new List<DnsResourceRecord>();
 
             //re-sign all records with new private keys
-            IReadOnlyList<AuthZone> zones = _dnsServer.AuthZoneManager.GetZoneWithSubDomainZones(_name);
+            IReadOnlyList<AuthZone> zones = _dnsServer.AuthZoneManager.GetApexZoneWithSubDomainZones(_name);
 
             foreach (AuthZone zone in zones)
             {
@@ -1288,9 +1212,32 @@ namespace DnsServerCore.Dns.Zones
                     dnsKeyTags += ", " + privateKey.KeyTag.ToString();
             }
 
-            LogManager log = _dnsServer.LogManager;
-            if (log is not null)
-                log.Write("The ZSK DNSKEYs (" + dnsKeyTags + ") from the primary zone were activated successfully: " + _name);
+            _dnsServer.LogManager.Write("The ZSK DNSKEYs (" + dnsKeyTags + ") from the primary zone were activated successfully: " + ToString());
+        }
+
+        public void ActivateKskDnsKey(ushort keyTag)
+        {
+            if (_dnssecStatus == AuthZoneDnssecStatus.Unsigned)
+                throw new DnsServerException("The zone must be signed.");
+
+            DnssecPrivateKey privateKey;
+
+            lock (_dnssecPrivateKeys)
+            {
+                if (!_dnssecPrivateKeys.TryGetValue(keyTag, out privateKey))
+                    throw new DnsServerException("Cannot activate private key: no such private key was found.");
+            }
+
+            if (privateKey.KeyType != DnssecPrivateKeyType.KeySigningKey)
+                throw new DnsServerException("Cannot activate private key: only a Key Signing Key (KSK) can be activated.");
+
+            if (privateKey.State != DnssecPrivateKeyState.Ready)
+                throw new DnsServerException("Cannot activate private key: the Key Signing Key (KSK) must be in 'Ready' state.");
+
+            if (privateKey.IsRetiring)
+                throw new DnsServerException("Cannot activate private key: the Key Signing Key (KSK) is already set to retire.");
+
+            privateKey.SetState(DnssecPrivateKeyState.Active);
         }
 
         public void RolloverDnsKey(ushort keyTag)
@@ -1326,12 +1273,14 @@ namespace DnsServerCore.Dns.Zones
                 case DnssecAlgorithm.RSASHA1_NSEC3_SHA1:
                 case DnssecAlgorithm.RSASHA256:
                 case DnssecAlgorithm.RSASHA512:
-                    GenerateAndAddRsaKey(privateKey.KeyType, privateKey.Algorithm, (privateKey as DnssecRsaPrivateKey).KeySize, privateKey.RolloverDays);
+                    GenerateAndAddPrivateKey(privateKey.KeyType, privateKey.Algorithm, privateKey.RolloverDays, (privateKey as DnssecRsaPrivateKey).KeySize);
                     break;
 
                 case DnssecAlgorithm.ECDSAP256SHA256:
                 case DnssecAlgorithm.ECDSAP384SHA384:
-                    GenerateAndAddEcdsaKey(privateKey.KeyType, privateKey.Algorithm, privateKey.RolloverDays);
+                case DnssecAlgorithm.ED25519:
+                case DnssecAlgorithm.ED448:
+                    GenerateAndAddPrivateKey(privateKey.KeyType, privateKey.Algorithm, privateKey.RolloverDays);
                     break;
 
                 default:
@@ -1342,7 +1291,7 @@ namespace DnsServerCore.Dns.Zones
             privateKey.SetToRetire();
         }
 
-        public void RetireDnsKey(ushort keyTag)
+        public async Task RetireDnsKeyAsync(ushort keyTag)
         {
             if (_dnssecStatus == AuthZoneDnssecStatus.Unsigned)
                 throw new DnsServerException("The zone must be signed.");
@@ -1362,7 +1311,7 @@ namespace DnsServerCore.Dns.Zones
                     {
                         case DnssecPrivateKeyState.Ready:
                         case DnssecPrivateKeyState.Active:
-                            if (!RetireKskDnsKeys(new DnssecPrivateKey[] { privateKeyToRetire }, true))
+                            if (!await RetireKskDnsKeysAsync([privateKeyToRetire], true))
                                 throw new DnsServerException("Cannot retire private key: no successor key was found to safely retire the key.");
 
                             break;
@@ -1376,7 +1325,7 @@ namespace DnsServerCore.Dns.Zones
                     switch (privateKeyToRetire.State)
                     {
                         case DnssecPrivateKeyState.Active:
-                            if (!RetireZskDnsKeys(new DnssecPrivateKey[] { privateKeyToRetire }, true))
+                            if (!RetireZskDnsKeys([privateKeyToRetire], true))
                                 throw new DnsServerException("Cannot retire private key: no successor key was found to safely retire the key.");
 
                             break;
@@ -1391,9 +1340,11 @@ namespace DnsServerCore.Dns.Zones
             }
         }
 
-        private bool RetireKskDnsKeys(IReadOnlyList<DnssecPrivateKey> kskPrivateKeys, bool ignoreAlgorithm)
+        private async Task<bool> RetireKskDnsKeysAsync(IReadOnlyList<DnssecPrivateKey> kskPrivateKeys, bool ignoreAlgorithm)
         {
             string dnsKeyTags = null;
+            uint dsTtl = 0;
+            uint parentSidePropagationDelay = 0;
 
             foreach (DnssecPrivateKey kskPrivateKey in kskPrivateKeys)
             {
@@ -1454,7 +1405,13 @@ namespace DnsServerCore.Dns.Zones
 
                 if (isSafeToRetire)
                 {
-                    kskPrivateKey.SetState(DnssecPrivateKeyState.Retired);
+                    if (dsTtl == 0)
+                        dsTtl = await GetDSTtlAsync();
+
+                    if (parentSidePropagationDelay == 0)
+                        parentSidePropagationDelay = await GetParentSidePropagationDelayAsync();
+
+                    kskPrivateKey.SetState(DnssecPrivateKeyState.Retired, dsTtl + parentSidePropagationDelay);
 
                     if (dnsKeyTags is null)
                         dnsKeyTags = kskPrivateKey.KeyTag.ToString();
@@ -1465,9 +1422,7 @@ namespace DnsServerCore.Dns.Zones
 
             if (dnsKeyTags is not null)
             {
-                LogManager log = _dnsServer.LogManager;
-                if (log is not null)
-                    log.Write("The KSK DNSKEYs (" + dnsKeyTags + ") from the primary zone were retired successfully: " + _name);
+                _dnsServer.LogManager.Write("The KSK DNSKEYs (" + dnsKeyTags + ") from the primary zone were retired successfully: " + ToString());
 
                 return true;
             }
@@ -1479,6 +1434,8 @@ namespace DnsServerCore.Dns.Zones
         {
             string dnsKeyTags = null;
             List<DnssecPrivateKey> zskToDeactivate = null;
+            uint maxRRSigTtl = 0;
+            uint propagationDelay = 0;
 
             foreach (DnssecPrivateKey zskPrivateKey in zskPrivateKeys)
             {
@@ -1530,7 +1487,13 @@ namespace DnsServerCore.Dns.Zones
 
                 if (isSafeToRetire)
                 {
-                    zskPrivateKey.SetState(DnssecPrivateKeyState.Retired);
+                    if (maxRRSigTtl == 0)
+                        maxRRSigTtl = GetMaxRRSigTtl();
+
+                    if (propagationDelay == 0)
+                        propagationDelay = GetPropagationDelay();
+
+                    zskPrivateKey.SetState(DnssecPrivateKeyState.Retired, maxRRSigTtl + propagationDelay);
 
                     if (zskToDeactivate is null)
                         zskToDeactivate = new List<DnssecPrivateKey>();
@@ -1549,9 +1512,7 @@ namespace DnsServerCore.Dns.Zones
 
             if (dnsKeyTags is not null)
             {
-                LogManager log = _dnsServer.LogManager;
-                if (log is not null)
-                    log.Write("The ZSK DNSKEYs (" + dnsKeyTags + ") from the primary zone were retired successfully: " + _name);
+                _dnsServer.LogManager.Write("The ZSK DNSKEYs (" + dnsKeyTags + ") from the primary zone were retired successfully: " + ToString());
 
                 return true;
             }
@@ -1564,7 +1525,7 @@ namespace DnsServerCore.Dns.Zones
             //remove all RRSIGs for the DNSKEYs
             List<DnsResourceRecord> deletedRecords = new List<DnsResourceRecord>();
 
-            IReadOnlyList<AuthZone> zones = _dnsServer.AuthZoneManager.GetZoneWithSubDomainZones(_name);
+            IReadOnlyList<AuthZone> zones = _dnsServer.AuthZoneManager.GetApexZoneWithSubDomainZones(_name);
 
             foreach (AuthZone zone in zones)
             {
@@ -1602,12 +1563,10 @@ namespace DnsServerCore.Dns.Zones
                     dnsKeyTags += ", " + privateKey.KeyTag.ToString();
             }
 
-            LogManager log = _dnsServer.LogManager;
-            if (log is not null)
-                log.Write("The ZSK DNSKEYs (" + dnsKeyTags + ") from the primary zone were deactivated successfully: " + _name);
+            _dnsServer.LogManager.Write("The ZSK DNSKEYs (" + dnsKeyTags + ") from the primary zone were deactivated successfully: " + ToString());
         }
 
-        private void RevokeKskDnsKeys(IReadOnlyList<DnssecPrivateKey> kskPrivateKeys)
+        private void RevokeKskDnsKeys(List<DnssecPrivateKey> kskPrivateKeys)
         {
             if (!_entries.TryGetValue(DnsResourceRecordType.DNSKEY, out IReadOnlyList<DnsResourceRecord> existingDnsKeyRecords))
                 throw new InvalidOperationException();
@@ -1637,10 +1596,14 @@ namespace DnsServerCore.Dns.Zones
             uint dnsKeyTtl = existingDnsKeyRecords[0].OriginalTtlValue;
             List<ushort> keyTagsToRemove = new List<ushort>(kskPrivateKeys.Count);
 
+            //rfc7583#section-3.3.4
+            //modifiedQueryInterval = MAX(1hr, MIN(15 days, TTLkey / 2)) 
+            uint modifiedQueryInterval = Math.Max(3600u, Math.Min(15 * 24 * 60 * 60, dnsKeyTtl / 2));
+
             foreach (DnssecPrivateKey privateKey in kskPrivateKeys)
             {
                 keyTagsToRemove.Add(privateKey.KeyTag);
-                privateKey.SetState(DnssecPrivateKeyState.Revoked);
+                privateKey.SetState(DnssecPrivateKeyState.Revoked, modifiedQueryInterval);
 
                 DnsResourceRecord revokedDnsKeyRecord = new DnsResourceRecord(_name, DnsResourceRecordType.DNSKEY, DnsClass.IN, dnsKeyTtl, privateKey.DnsKey);
                 dnsKeyRecords.Add(revokedDnsKeyRecord);
@@ -1711,9 +1674,7 @@ namespace DnsServerCore.Dns.Zones
                     _dnssecPrivateKeys.Add(privateKey.KeyTag, privateKey);
             }
 
-            LogManager log = _dnsServer.LogManager;
-            if (log is not null)
-                log.Write("The KSK DNSKEYs (" + dnsKeyTags + ") from the primary zone were revoked successfully: " + _name);
+            _dnsServer.LogManager.Write("The KSK DNSKEYs (" + dnsKeyTags + ") from the primary zone were revoked successfully: " + ToString());
         }
 
         private void UnpublishDnsKeys(IReadOnlyList<DnssecPrivateKey> deadPrivateKeys)
@@ -1806,12 +1767,10 @@ namespace DnsServerCore.Dns.Zones
                 }
             }
 
-            LogManager log = _dnsServer.LogManager;
-            if (log is not null)
-                log.Write("The DNSKEYs (" + dnsKeyTags + ") from the primary zone were unpublished successfully: " + _name);
+            _dnsServer.LogManager.Write("The DNSKEYs (" + dnsKeyTags + ") from the primary zone were unpublished successfully: " + ToString());
         }
 
-        private async Task<IReadOnlyList<DnssecPrivateKey>> GetDSPublishedPrivateKeys(IReadOnlyList<DnssecPrivateKey> privateKeys)
+        private async Task<IReadOnlyList<DnssecPrivateKey>> GetDSPublishedPrivateKeysAsync(IReadOnlyList<DnssecPrivateKey> privateKeys, CancellationToken cancellationToken = default)
         {
             if (_name.Length == 0)
                 return privateKeys; //zone is root
@@ -1819,7 +1778,21 @@ namespace DnsServerCore.Dns.Zones
             //delete any existing DS entries from cache to allow resolving latest ones
             _dnsServer.CacheZoneManager.DeleteZone(_name);
 
-            IReadOnlyList<DnsDSRecordData> dsRecords = DnsClient.ParseResponseDS(await _dnsServer.DirectQueryAsync(new DnsQuestionRecord(_name, DnsResourceRecordType.DS, DnsClass.IN)));
+            DirectDnsClient dnsClient = new DirectDnsClient(_dnsServer);
+            dnsClient.DnssecValidation = true;
+            dnsClient.Timeout = 10000;
+
+            IReadOnlyList<DnsDSRecordData> dsRecords;
+
+            try
+            {
+                dsRecords = DnsClient.ParseResponseDS(await dnsClient.ResolveAsync(new DnsQuestionRecord(_name, DnsResourceRecordType.DS, DnsClass.IN), cancellationToken: cancellationToken));
+            }
+            catch
+            {
+                //suppress exception here to avoid filling log file
+                return [];
+            }
 
             List<DnssecPrivateKey> activePrivateKeys = new List<DnssecPrivateKey>(dsRecords.Count);
 
@@ -1843,7 +1816,7 @@ namespace DnsServerCore.Dns.Zones
             List<DnsResourceRecord> addedRecords = new List<DnsResourceRecord>();
             List<DnsResourceRecord> deletedRecords = new List<DnsResourceRecord>();
 
-            IReadOnlyList<AuthZone> zones = _dnsServer.AuthZoneManager.GetZoneWithSubDomainZones(_name);
+            IReadOnlyList<AuthZone> zones = _dnsServer.AuthZoneManager.GetApexZoneWithSubDomainZones(_name);
 
             foreach (AuthZone zone in zones)
             {
@@ -1909,6 +1882,12 @@ namespace DnsServerCore.Dns.Zones
                 default:
                     if ((rrsetType == DnsResourceRecordType.NS) && (records[0].Name.Length > _name.Length))
                         return Array.Empty<DnsResourceRecord>(); //referrer NS records are not signed
+
+                    foreach (DnsResourceRecord record in records)
+                    {
+                        if (record.GetAuthGenericRecordInfo().Disabled)
+                            throw new DnsServerException("Cannot sign RRSet: Signing disabled records is not supported.");
+                    }
 
                     lock (_dnssecPrivateKeys)
                     {
@@ -1985,6 +1964,8 @@ namespace DnsServerCore.Dns.Zones
 
                     int apexLabelCount = DnsRRSIGRecordData.GetLabelCount(_name);
                     int zoneLabelCount = DnsRRSIGRecordData.GetLabelCount(zone.Name);
+                    if (zone.Name.StartsWith("*.", StringComparison.Ordinal) || zone.Name.Equals('*'))
+                        zoneLabelCount++; //need to consider wildcard label for ENT detection
 
                     if ((zoneLabelCount - apexLabelCount) > 1)
                     {
@@ -2063,7 +2044,7 @@ namespace DnsServerCore.Dns.Zones
         private void UpdateNSec3RRSetFor(AuthZone zone)
         {
             uint ttl = GetZoneSoaMinimum();
-            bool noSubDomainExistsForEmptyZone = (zone.IsEmpty || zone.HasOnlyNSec3Records()) && !_dnsServer.AuthZoneManager.SubDomainExists(_name, zone.Name);
+            bool noSubDomainExistsForEmptyZone = (zone.IsEmpty || zone.HasOnlyNSec3Records()) && !_dnsServer.AuthZoneManager.SubDomainExistsFor(_name, zone.Name);
 
             IReadOnlyList<DnsResourceRecord> newNSec3Records = GetUpdatedNSec3RRSetFor(zone, ttl, noSubDomainExistsForEmptyZone);
             if (newNSec3Records.Count > 0)
@@ -2198,7 +2179,7 @@ namespace DnsServerCore.Dns.Zones
             if (nextHashedOwnerName is null)
                 nextHashedOwnerName = DnsNSEC3RecordData.GetHashedOwnerNameFrom(hashedOwnerName); //only 1 NSEC3 record in zone
 
-            IReadOnlyList<DnsResourceRecord> newNSec3Records = zone.CreateNSec3RRSet(hashedOwnerName, nextHashedOwnerName, ttl, nsec3Param.Iterations, nsec3Param.SaltValue);
+            IReadOnlyList<DnsResourceRecord> newNSec3Records = zone.CreateNSec3RRSet(hashedOwnerName, nextHashedOwnerName, ttl, nsec3Param.Iterations, nsec3Param.Salt);
 
             if (forceGetNewRRSet)
                 return newNSec3Records;
@@ -2313,9 +2294,9 @@ namespace DnsServerCore.Dns.Zones
             DnsNSEC3RecordData newPreviousNSec3;
 
             if (wasRemoved)
-                newPreviousNSec3 = new DnsNSEC3RecordData(DnssecNSEC3HashAlgorithm.SHA1, DnssecNSEC3Flags.None, previousNSec3.Iterations, previousNSec3.SaltValue, currentNSec3.NextHashedOwnerNameValue, previousNSec3.Types);
+                newPreviousNSec3 = new DnsNSEC3RecordData(DnssecNSEC3HashAlgorithm.SHA1, DnssecNSEC3Flags.None, previousNSec3.Iterations, previousNSec3.Salt, currentNSec3.NextHashedOwnerNameValue, previousNSec3.Types);
             else
-                newPreviousNSec3 = new DnsNSEC3RecordData(DnssecNSEC3HashAlgorithm.SHA1, DnssecNSEC3Flags.None, previousNSec3.Iterations, previousNSec3.SaltValue, DnsNSEC3RecordData.GetHashedOwnerNameFrom(currentNSec3Record.Name), previousNSec3.Types);
+                newPreviousNSec3 = new DnsNSEC3RecordData(DnssecNSEC3HashAlgorithm.SHA1, DnssecNSEC3Flags.None, previousNSec3.Iterations, previousNSec3.Salt, DnsNSEC3RecordData.GetHashedOwnerNameFrom(currentNSec3Record.Name), previousNSec3.Types);
 
             DnsResourceRecord[] newPreviousNSec3Records = new DnsResourceRecord[] { new DnsResourceRecord(previousNSec3Record.Name, DnsResourceRecordType.NSEC3, DnsClass.IN, ttl, newPreviousNSec3) };
 
@@ -2342,39 +2323,8 @@ namespace DnsServerCore.Dns.Zones
 
         private uint GetSignatureValidityPeriod()
         {
-            //SOA EXPIRE + 3 days
-            return (_entries[DnsResourceRecordType.SOA][0].RDATA as DnsSOARecordData).Expire + (3 * 24 * 60 * 60);
-        }
-
-        internal DateTime GetDnsKeyStateReadyBy(DnssecPrivateKey privateKey)
-        {
-            return GetDnsKeyStateReadyOn(privateKey).AddMilliseconds(DNSSEC_TIMER_PERIODIC_INTERVAL);
-        }
-
-        private DateTime GetDnsKeyStateReadyOn(DnssecPrivateKey privateKey)
-        {
-            bool foundOldKsk = false;
-
-            lock (_dnssecPrivateKeys)
-            {
-                foreach (KeyValuePair<ushort, DnssecPrivateKey> dnssecPrivateKey in _dnssecPrivateKeys)
-                {
-                    DnssecPrivateKey kskPrivateKey = dnssecPrivateKey.Value;
-                    if (kskPrivateKey.KeyType == DnssecPrivateKeyType.KeySigningKey)
-                    {
-                        if ((kskPrivateKey.State == DnssecPrivateKeyState.Ready) || (kskPrivateKey.State == DnssecPrivateKeyState.Active))
-                        {
-                            foundOldKsk = true;
-                            break;
-                        }
-                    }
-                }
-            }
-
-            if (foundOldKsk)
-                return privateKey.StateChangedOn.AddSeconds(GetDnsKeyTtl() + GetPropagationDelay());
-            else
-                return privateKey.StateChangedOn.AddSeconds(GetMaxRecordTtl() + GetPropagationDelay()); //newly signed zone case
+            //SOA EXPIRE * 2
+            return GetZoneSoaExpire() * 2;
         }
 
         private uint GetPropagationDelay()
@@ -2384,7 +2334,7 @@ namespace DnsServerCore.Dns.Zones
             return soa.Refresh + soa.Retry;
         }
 
-        private async Task<uint> GetParentSidePropagationDelayAsync()
+        private async Task<uint> GetParentSidePropagationDelayAsync(CancellationToken cancellationToken = default)
         {
             uint parentSidePropagationDelay = 24 * 60 * 60;
 
@@ -2394,7 +2344,7 @@ namespace DnsServerCore.Dns.Zones
                 if (parent is null)
                     parent = "";
 
-                DnsDatagram soaResponse = await _dnsServer.DirectQueryAsync(new DnsQuestionRecord(parent, DnsResourceRecordType.SOA, DnsClass.IN), 10000);
+                DnsDatagram soaResponse = await _dnsServer.DirectQueryAsync(new DnsQuestionRecord(parent, DnsResourceRecordType.SOA, DnsClass.IN), 10000, cancellationToken: cancellationToken);
                 if (soaResponse.RCODE == DnsResponseCode.NoError)
                 {
                     IReadOnlyList<DnsResourceRecord> records;
@@ -2422,74 +2372,38 @@ namespace DnsServerCore.Dns.Zones
             }
             catch (Exception ex)
             {
-                LogManager log = _dnsServer.LogManager;
-                if (log is not null)
-                    log.Write(ex);
+                _dnsServer.LogManager.Write(ex);
             }
 
             return parentSidePropagationDelay;
-        }
-
-        private uint GetMaxRecordTtl()
-        {
-            uint maxTtl = 0;
-
-            foreach (KeyValuePair<DnsResourceRecordType, IReadOnlyList<DnsResourceRecord>> entry in _entries)
-            {
-                if (entry.Key == DnsResourceRecordType.RRSIG)
-                    continue;
-
-                IReadOnlyList<DnsResourceRecord> rrset = entry.Value;
-
-                //find min TTL
-                uint rrsetTtl = 0;
-
-                foreach (DnsResourceRecord rr in rrset)
-                {
-                    if ((rrsetTtl == 0) || (rrsetTtl > rr.OriginalTtlValue))
-                        rrsetTtl = rr.OriginalTtlValue;
-                }
-
-                if (rrsetTtl > maxTtl)
-                    maxTtl = rrsetTtl;
-            }
-
-            return maxTtl;
         }
 
         private uint GetMaxRRSigTtl()
         {
             uint maxTtl = 0;
 
-            if (!_entries.TryGetValue(DnsResourceRecordType.RRSIG, out IReadOnlyList<DnsResourceRecord> rrsigRecords))
-                throw new InvalidOperationException();
-
-            foreach (DnsResourceRecord rr in rrsigRecords)
+            foreach (AuthZone zone in _dnsServer.AuthZoneManager.GetApexZoneWithSubDomainZones(_name))
             {
-                if (rr.OriginalTtlValue > maxTtl)
-                    maxTtl = rr.OriginalTtlValue;
+                if (!zone.Entries.TryGetValue(DnsResourceRecordType.RRSIG, out IReadOnlyList<DnsResourceRecord> rrsigRecords))
+                    continue;
+
+                foreach (DnsResourceRecord rr in rrsigRecords)
+                {
+                    if (rr.OriginalTtlValue > maxTtl)
+                        maxTtl = rr.OriginalTtlValue;
+                }
             }
 
             return maxTtl;
         }
 
-        private uint GetZoneSoaMinimum()
-        {
-            return (_entries[DnsResourceRecordType.SOA][0].RDATA as DnsSOARecordData).Minimum;
-        }
-
-        internal uint GetZoneSoaExpire()
-        {
-            return (_entries[DnsResourceRecordType.SOA][0].RDATA as DnsSOARecordData).Expire;
-        }
-
-        private async Task<uint> GetDSTtl()
+        private async Task<uint> GetDSTtlAsync(CancellationToken cancellationToken = default)
         {
             uint dsTtl = 24 * 60 * 60;
 
             try
             {
-                DnsDatagram dsResponse = await _dnsServer.DirectQueryAsync(new DnsQuestionRecord(_name, DnsResourceRecordType.DS, DnsClass.IN), 10000);
+                DnsDatagram dsResponse = await _dnsServer.DirectQueryAsync(new DnsQuestionRecord(_name, DnsResourceRecordType.DS, DnsClass.IN), 10000, cancellationToken: cancellationToken);
                 if (dsResponse.RCODE == DnsResponseCode.NoError)
                 {
                     if (dsResponse.Answer.Count > 0)
@@ -2514,9 +2428,7 @@ namespace DnsServerCore.Dns.Zones
             }
             catch (Exception ex)
             {
-                LogManager log = _dnsServer.LogManager;
-                if (log is not null)
-                    log.Write(ex);
+                _dnsServer.LogManager.Write(ex);
             }
 
             return dsTtl;
@@ -2586,120 +2498,12 @@ namespace DnsServerCore.Dns.Zones
 
         #endregion
 
-        #region versioning
-
-        internal void CommitAndIncrementSerial(IReadOnlyList<DnsResourceRecord> deletedRecords = null, IReadOnlyList<DnsResourceRecord> addedRecords = null)
-        {
-            if (_internal)
-                return;
-
-            lock (_history)
-            {
-                DnsResourceRecord oldSoaRecord = _entries[DnsResourceRecordType.SOA][0];
-                DnsResourceRecord newSoaRecord;
-                {
-                    DnsSOARecordData oldSoa = oldSoaRecord.RDATA as DnsSOARecordData;
-
-                    if ((addedRecords is not null) && (addedRecords.Count == 1) && (addedRecords[0].Type == DnsResourceRecordType.SOA))
-                    {
-                        DnsResourceRecord addSoaRecord = addedRecords[0];
-                        DnsSOARecordData addSoa = addSoaRecord.RDATA as DnsSOARecordData;
-
-                        uint serial = oldSoa.Serial;
-
-                        if (addSoa.Serial > serial)
-                            serial = addSoa.Serial;
-                        else if (serial < uint.MaxValue)
-                            serial++;
-                        else
-                            serial = 1;
-
-                        newSoaRecord = new DnsResourceRecord(_name, DnsResourceRecordType.SOA, DnsClass.IN, addSoaRecord.TtlValue, new DnsSOARecordData(addSoa.PrimaryNameServer, addSoa.ResponsiblePerson, serial, addSoa.Refresh, addSoa.Retry, addSoa.Expire, addSoa.Minimum)) { Tag = addSoaRecord.Tag };
-                        addedRecords = null;
-                    }
-                    else
-                    {
-                        uint serial = oldSoa.Serial;
-
-                        if (serial < uint.MaxValue)
-                            serial++;
-                        else
-                            serial = 1;
-
-                        newSoaRecord = new DnsResourceRecord(_name, DnsResourceRecordType.SOA, DnsClass.IN, oldSoaRecord.TtlValue, new DnsSOARecordData(oldSoa.PrimaryNameServer, oldSoa.ResponsiblePerson, serial, oldSoa.Refresh, oldSoa.Retry, oldSoa.Expire, oldSoa.Minimum)) { Tag = oldSoaRecord.Tag };
-                    }
-                }
-
-                DnsResourceRecord[] newSoaRecords = new DnsResourceRecord[] { newSoaRecord };
-
-                //update SOA
-                _entries[DnsResourceRecordType.SOA] = newSoaRecords;
-
-                IReadOnlyList<DnsResourceRecord> newRRSigRecords = null;
-                IReadOnlyList<DnsResourceRecord> deletedRRSigRecords = null;
-
-                if (_dnssecStatus != AuthZoneDnssecStatus.Unsigned)
-                {
-                    //sign SOA and update RRSig
-                    newRRSigRecords = SignRRSet(newSoaRecords);
-                    AddOrUpdateRRSigRecords(newRRSigRecords, out deletedRRSigRecords);
-                }
-
-                //remove RR info from old SOA to allow creating new RR info for it during SetDeletedOn()
-                oldSoaRecord.Tag = null;
-
-                //start commit
-                oldSoaRecord.SetDeletedOn(DateTime.UtcNow);
-
-                //write removed
-                _history.Add(oldSoaRecord);
-
-                if (deletedRecords is not null)
-                {
-                    foreach (DnsResourceRecord deletedRecord in deletedRecords)
-                    {
-                        if (deletedRecord.IsDisabled())
-                            continue;
-
-                        _history.Add(deletedRecord);
-
-                        if (deletedRecord.Type == DnsResourceRecordType.NS)
-                            _history.AddRange(deletedRecord.GetGlueRecords());
-                    }
-                }
-
-                if (deletedRRSigRecords is not null)
-                    _history.AddRange(deletedRRSigRecords);
-
-                //write added
-                _history.Add(newSoaRecord);
-
-                if (addedRecords is not null)
-                {
-                    foreach (DnsResourceRecord addedRecord in addedRecords)
-                    {
-                        if (addedRecord.IsDisabled())
-                            continue;
-
-                        _history.Add(addedRecord);
-
-                        if (addedRecord.Type == DnsResourceRecordType.NS)
-                            _history.AddRange(addedRecord.GetGlueRecords());
-                    }
-                }
-
-                if (newRRSigRecords is not null)
-                    _history.AddRange(newRRSigRecords);
-
-                //end commit
-
-                CleanupHistory(_history);
-            }
-        }
-
-        #endregion
-
         #region public
+
+        public override string GetZoneTypeName()
+        {
+            return "Primary";
+        }
 
         public override void SetRecords(DnsResourceRecordType type, IReadOnlyList<DnsResourceRecord> records)
         {
@@ -2714,7 +2518,7 @@ namespace DnsServerCore.Dns.Zones
                     default:
                         foreach (DnsResourceRecord record in records)
                         {
-                            if (record.IsDisabled())
+                            if (record.GetAuthGenericRecordInfo().Disabled)
                                 throw new DnsServerException("Cannot set records: disabling records in a signed zones is not supported.");
                         }
 
@@ -2736,18 +2540,33 @@ namespace DnsServerCore.Dns.Zones
                     DnsSOARecordData newSoa = newSoaRecord.RDATA as DnsSOARecordData;
 
                     if (newSoaRecord.OriginalTtlValue > newSoa.Expire)
-                        throw new DnsServerException("Failed to set records: TTL cannot be greater than SOA EXPIRE.");
+                        throw new DnsServerException("Cannot set record: TTL cannot be greater than SOA EXPIRE.");
 
                     if (newSoa.Retry > newSoa.Refresh)
-                        throw new DnsServerException("Failed to set records: SOA RETRY cannot be greater than SOA REFRESH.");
+                        throw new DnsServerException("Cannot set record: SOA RETRY cannot be greater than SOA REFRESH.");
 
                     if (newSoa.Refresh > newSoa.Expire)
-                        throw new DnsServerException("Failed to set records: SOA REFRESH cannot be greater than SOA EXPIRE.");
+                        throw new DnsServerException("Cannot set record: SOA REFRESH cannot be greater than SOA EXPIRE.");
 
-                    //remove any resource record info except comments
-                    string comments = newSoaRecord.GetComments();
-                    newSoaRecord.Tag = null;
-                    newSoaRecord.SetComments(comments);
+                    //remove any record info except serial date scheme and comments
+                    bool useSoaSerialDateScheme;
+                    string comments;
+                    {
+                        SOARecordInfo recordInfo = newSoaRecord.GetAuthSOARecordInfo();
+
+                        useSoaSerialDateScheme = recordInfo.UseSoaSerialDateScheme;
+                        comments = recordInfo.Comments;
+                    }
+
+                    newSoaRecord.Tag = null; //remove old record info
+
+                    {
+                        SOARecordInfo recordInfo = newSoaRecord.GetAuthSOARecordInfo();
+
+                        recordInfo.UseSoaSerialDateScheme = useSoaSerialDateScheme;
+                        recordInfo.Comments = comments;
+                        recordInfo.LastModified = DateTime.UtcNow;
+                    }
 
                     uint oldSoaMinimum = GetZoneSoaMinimum();
 
@@ -2783,10 +2602,10 @@ namespace DnsServerCore.Dns.Zones
 
                 default:
                     if (records[0].OriginalTtlValue > GetZoneSoaExpire())
-                        throw new DnsServerException("Failed to set records: TTL cannot be greater than SOA EXPIRE.");
+                        throw new DnsServerException("Cannot set records: TTL cannot be greater than SOA EXPIRE.");
 
                     if (!TrySetRecords(type, records, out IReadOnlyList<DnsResourceRecord> deletedRecords))
-                        throw new DnsServerException("Failed to set records. Please try again.");
+                        throw new DnsServerException("Cannot set records. Please try again.");
 
                     CommitAndIncrementSerial(deletedRecords, records);
 
@@ -2798,7 +2617,7 @@ namespace DnsServerCore.Dns.Zones
             }
         }
 
-        public override void AddRecord(DnsResourceRecord record)
+        public override bool AddRecord(DnsResourceRecord record)
         {
             if (_dnssecStatus != AuthZoneDnssecStatus.Unsigned)
             {
@@ -2809,7 +2628,7 @@ namespace DnsServerCore.Dns.Zones
                         throw new DnsServerException("The record type is not supported by DNSSEC signed primary zones.");
 
                     default:
-                        if (record.IsDisabled())
+                        if (record.GetAuthGenericRecordInfo().Disabled)
                             throw new DnsServerException("Cannot add record: disabling records in a signed zones is not supported.");
 
                         break;
@@ -2836,7 +2655,7 @@ namespace DnsServerCore.Dns.Zones
 
                 default:
                     if (record.OriginalTtlValue > GetZoneSoaExpire())
-                        throw new DnsServerException("Failed to add record: TTL cannot be greater than SOA EXPIRE.");
+                        throw new DnsServerException("Cannot add record: TTL cannot be greater than SOA EXPIRE.");
 
                     AddRecord(record, out IReadOnlyList<DnsResourceRecord> addedRecords, out IReadOnlyList<DnsResourceRecord> deletedRecords);
 
@@ -2848,8 +2667,11 @@ namespace DnsServerCore.Dns.Zones
                             UpdateDnssecRecordsFor(this, record.Type);
 
                         TriggerNotify();
+
+                        return true;
                     }
-                    break;
+
+                    return false;
             }
         }
 
@@ -2884,7 +2706,7 @@ namespace DnsServerCore.Dns.Zones
             }
         }
 
-        public override bool DeleteRecord(DnsResourceRecordType type, DnsResourceRecordData record)
+        public override bool DeleteRecord(DnsResourceRecordType type, DnsResourceRecordData rdata)
         {
             switch (type)
             {
@@ -2899,9 +2721,9 @@ namespace DnsServerCore.Dns.Zones
                     throw new InvalidOperationException("Cannot delete DNSSEC records.");
 
                 default:
-                    if (TryDeleteRecord(type, record, out DnsResourceRecord deletedRecord))
+                    if (TryDeleteRecord(type, rdata, out DnsResourceRecord deletedRecord))
                     {
-                        CommitAndIncrementSerial(new DnsResourceRecord[] { deletedRecord });
+                        CommitAndIncrementSerial([deletedRecord]);
 
                         if (_dnssecStatus != AuthZoneDnssecStatus.Unsigned)
                             UpdateDnssecRecordsFor(this, type);
@@ -2933,14 +2755,14 @@ namespace DnsServerCore.Dns.Zones
                     if (oldRecord.Type != newRecord.Type)
                         throw new InvalidOperationException("Old and new record types do not match.");
 
-                    if ((_dnssecStatus != AuthZoneDnssecStatus.Unsigned) && newRecord.IsDisabled())
+                    if ((_dnssecStatus != AuthZoneDnssecStatus.Unsigned) && newRecord.GetAuthGenericRecordInfo().Disabled)
                         throw new DnsServerException("Cannot update record: disabling records in a signed zones is not supported.");
 
                     if (newRecord.OriginalTtlValue > GetZoneSoaExpire())
                         throw new DnsServerException("Cannot update record: TTL cannot be greater than SOA EXPIRE.");
 
                     if (!TryDeleteRecord(oldRecord.Type, oldRecord.RDATA, out DnsResourceRecord deletedRecord))
-                        throw new InvalidOperationException("Cannot update record: the record does not exists to be updated.");
+                        throw new DnsServerException("Cannot update record: the record does not exists to be updated.");
 
                     AddRecord(newRecord, out IReadOnlyList<DnsResourceRecord> addedRecords, out IReadOnlyList<DnsResourceRecord> deletedRecords);
 
@@ -2958,66 +2780,40 @@ namespace DnsServerCore.Dns.Zones
             }
         }
 
-        public IReadOnlyList<DnsResourceRecord> GetHistory()
-        {
-            lock (_history)
-            {
-                return _history.ToArray();
-            }
-        }
-
         #endregion
 
         #region properties
 
-        public bool Internal
-        { get { return _internal; } }
-
         public override bool Disabled
         {
-            get { return _disabled; }
+            get { return base.Disabled; }
             set
             {
-                if (_disabled != value)
-                {
-                    _disabled = value;
+                if (base.Disabled == value)
+                    return;
 
-                    if (_disabled)
-                        DisableNotifyTimer();
-                    else
-                        TriggerNotify();
-                }
-            }
-        }
+                base.Disabled = value; //set value early to be able to use it for notify
 
-        public override AuthZoneTransfer ZoneTransfer
-        {
-            get { return _zoneTransfer; }
-            set
-            {
-                if (_internal)
-                    throw new InvalidOperationException();
-
-                base.ZoneTransfer = value;
+                if (value)
+                    DisableNotifyTimer();
+                else
+                    TriggerNotify();
             }
         }
 
         public override AuthZoneNotify Notify
         {
-            get { return _notify; }
+            get { return base.Notify; }
             set
             {
-                if (_internal)
-                    throw new InvalidOperationException();
+                switch (value)
+                {
+                    case AuthZoneNotify.SeparateNameServersForCatalogAndMemberZones:
+                        throw new ArgumentException("The Notify option is invalid for " + GetZoneTypeName() + " zones: " + value.ToString(), nameof(Notify));
+                }
 
                 base.Notify = value;
             }
-        }
-
-        public IReadOnlyDictionary<string, object> TsigKeyNames
-        {
-            get { return _tsigKeyNames; }
-            set { _tsigKeyNames = value; }
         }
 
         public IReadOnlyCollection<DnssecPrivateKey> DnssecPrivateKeys

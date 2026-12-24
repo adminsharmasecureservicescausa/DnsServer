@@ -1,6 +1,6 @@
 ﻿/*
 Technitium DNS Server
-Copyright (C) 2022  Shreyas Zare (shreyas@technitium.com)
+Copyright (C) 2026  Shreyas Zare (shreyas@technitium.com)
 
 This program is free software: you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
@@ -37,7 +37,7 @@ namespace DnsServerCore.Dns.Trees
         static DomainTree()
         {
             _keyMap = new byte[256];
-            _reverseKeyMap = new byte[40];
+            _reverseKeyMap = new byte[41];
 
             int keyCode;
 
@@ -61,27 +61,33 @@ namespace DnsServerCore.Dns.Trees
                     _keyMap[i] = (byte)keyCode;
                     _reverseKeyMap[keyCode] = (byte)i;
                 }
+                else if (i == 47) //[/]
+                {
+                    keyCode = 3;
+                    _keyMap[i] = (byte)keyCode;
+                    _reverseKeyMap[keyCode] = (byte)i;
+                }
                 else if ((i >= 48) && (i <= 57)) //[0-9]
                 {
-                    keyCode = i - 45; //3 - 12
+                    keyCode = i - 44; //4 - 13
                     _keyMap[i] = (byte)keyCode;
                     _reverseKeyMap[keyCode] = (byte)i;
                 }
                 else if (i == 95) //[_]
                 {
-                    keyCode = 13;
+                    keyCode = 14;
                     _keyMap[i] = (byte)keyCode;
                     _reverseKeyMap[keyCode] = (byte)i;
                 }
                 else if ((i >= 97) && (i <= 122)) //[a-z]
                 {
-                    keyCode = i - 83; //14 - 39
+                    keyCode = i - 82; //15 - 40
                     _keyMap[i] = (byte)keyCode;
                     _reverseKeyMap[keyCode] = (byte)i;
                 }
                 else if ((i >= 65) && (i <= 90)) //[A-Z]
                 {
-                    keyCode = i - 51; //14 - 39
+                    keyCode = i - 50; //15 - 40
                     _keyMap[i] = (byte)keyCode;
                 }
                 else
@@ -92,20 +98,25 @@ namespace DnsServerCore.Dns.Trees
         }
 
         public DomainTree()
-            : base(40)
+            : base(41)
         { }
 
         #endregion
 
         #region protected
 
-        protected override byte[] ConvertToByteKey(string domain)
+        protected override byte[] ConvertToByteKey(string domain, bool throwException = true)
         {
             if (domain.Length == 0)
-                return Array.Empty<byte>();
+                return [];
 
             if (domain.Length > 255)
-                throw new InvalidDomainNameException("Invalid domain name [" + domain + "]: length cannot exceed 255 bytes.");
+            {
+                if (throwException)
+                    throw new InvalidDomainNameException("Invalid domain name [" + domain + "]: length cannot exceed 255 bytes.");
+
+                return null;
+            }
 
             byte[] key = new byte[domain.Length + 1];
             int keyOffset = 0;
@@ -125,16 +136,20 @@ namespace DnsServerCore.Dns.Trees
                 labelLength = labelEnd - labelStart;
 
                 if (labelLength == 0)
-                    throw new InvalidDomainNameException("Invalid domain name [" + domain + "]: label length cannot be 0 byte.");
+                {
+                    if (throwException)
+                        throw new InvalidDomainNameException("Invalid domain name [" + domain + "]: label length cannot be 0 byte.");
+
+                    return null;
+                }
 
                 if (labelLength > 63)
-                    throw new InvalidDomainNameException("Invalid domain name [" + domain + "]: label length cannot exceed 63 bytes.");
+                {
+                    if (throwException)
+                        throw new InvalidDomainNameException("Invalid domain name [" + domain + "]: label length cannot exceed 63 bytes.");
 
-                if (domain[labelStart + 1] == '-')
-                    throw new InvalidDomainNameException("Invalid domain name [" + domain + "]: label cannot start with hyphen.");
-
-                if (domain[labelEnd] == '-')
-                    throw new InvalidDomainNameException("Invalid domain name [" + domain + "]: label cannot end with hyphen.");
+                    return null;
+                }
 
                 if ((labelLength == 1) && (domain[labelStart + 1] == '*')) //[*]
                 {
@@ -146,11 +161,21 @@ namespace DnsServerCore.Dns.Trees
                     {
                         labelChar = domain[i];
                         if (labelChar >= _keyMap.Length)
-                            throw new InvalidDomainNameException("Invalid domain name [" + domain + "]: invalid character [" + labelChar + "] was found.");
+                        {
+                            if (throwException)
+                                throw new InvalidDomainNameException("Invalid domain name [" + domain + "]: invalid character [" + labelChar + "] was found.");
+
+                            return null;
+                        }
 
                         labelKeyCode = _keyMap[labelChar];
                         if (labelKeyCode == 0xff)
-                            throw new InvalidDomainNameException("Invalid domain name [" + domain + "]: invalid character [" + labelChar + "] was found.");
+                        {
+                            if (throwException)
+                                throw new InvalidDomainNameException("Invalid domain name [" + domain + "]: invalid character [" + labelChar + "] was found.");
+
+                            return null;
+                        }
 
                         key[keyOffset++] = labelKeyCode;
                     }
@@ -170,7 +195,7 @@ namespace DnsServerCore.Dns.Trees
             if (length < 1)
                 return null;
 
-            byte[] domain = new byte[length];
+            Span<byte> domain = stackalloc byte[length];
             int i;
             int k;
 
@@ -183,7 +208,7 @@ namespace DnsServerCore.Dns.Trees
                 domain[i] = _reverseKeyMap[k];
             }
 
-            return Encoding.ASCII.GetString(domain, 0, i);
+            return Encoding.ASCII.GetString(domain.Slice(0, i));
         }
 
         #endregion

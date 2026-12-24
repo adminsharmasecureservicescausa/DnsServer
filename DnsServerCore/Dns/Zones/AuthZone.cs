@@ -1,6 +1,6 @@
 ﻿/*
 Technitium DNS Server
-Copyright (C) 2022  Shreyas Zare (shreyas@technitium.com)
+Copyright (C) 2026  Shreyas Zare (shreyas@technitium.com)
 
 This program is free software: you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
@@ -29,7 +29,7 @@ namespace DnsServerCore.Dns.Zones
     {
         #region variables
 
-        protected bool _disabled;
+        bool _disabled;
 
         #endregion
 
@@ -56,21 +56,29 @@ namespace DnsServerCore.Dns.Zones
 
             if (records.Count == 1)
             {
-                if (records[0].IsDisabled())
+                GenericRecordInfo authRecordInfo = records[0].GetAuthGenericRecordInfo();
+
+                if (authRecordInfo.Disabled)
                     return Array.Empty<DnsResourceRecord>(); //record disabled
 
                 //update last used on
-                records[0].GetRecordInfo().LastUsedOn = DateTime.UtcNow;
+                authRecordInfo.LastUsedOn = DateTime.UtcNow;
 
                 return records;
             }
 
             List<DnsResourceRecord> newRecords = new List<DnsResourceRecord>(records.Count);
+            DateTime utcNow = DateTime.UtcNow;
 
             foreach (DnsResourceRecord record in records)
             {
-                if (record.IsDisabled())
+                GenericRecordInfo authRecordInfo = record.GetAuthGenericRecordInfo();
+
+                if (authRecordInfo.Disabled)
                     continue; //record disabled
+
+                //update last used on
+                authRecordInfo.LastUsedOn = utcNow;
 
                 newRecords.Add(record);
             }
@@ -86,12 +94,6 @@ namespace DnsServerCore.Dns.Zones
                         break;
                 }
             }
-
-            //update last used on
-            DateTime utcNow = DateTime.UtcNow;
-
-            foreach (DnsResourceRecord record in newRecords)
-                record.GetRecordInfo().LastUsedOn = utcNow;
 
             return newRecords;
         }
@@ -112,7 +114,7 @@ namespace DnsServerCore.Dns.Zones
             {
                 if ((rrsigRecord.RDATA as DnsRRSIGRecordData).TypeCovered == type)
                 {
-                    rrsigRecord.GetRecordInfo().LastUsedOn = utcNow;
+                    rrsigRecord.GetAuthGenericRecordInfo().LastUsedOn = utcNow;
                     newRecords.Add(rrsigRecord);
                 }
             }
@@ -126,6 +128,25 @@ namespace DnsServerCore.Dns.Zones
 
         internal bool TrySetRecords(DnsResourceRecordType type, IReadOnlyList<DnsResourceRecord> records, out IReadOnlyList<DnsResourceRecord> deletedRecords)
         {
+            switch (type)
+            {
+                case DnsResourceRecordType.CNAME:
+                    if ((!_entries.IsEmpty) && !_entries.ContainsKey(DnsResourceRecordType.CNAME))
+                        throw new InvalidOperationException("Cannot add record: a CNAME record cannot exists with other record types for the same name.");
+
+                    break;
+
+                case DnsResourceRecordType.NSEC:
+                case DnsResourceRecordType.RRSIG:
+                    break; //ignore
+
+                default:
+                    if (_entries.ContainsKey(DnsResourceRecordType.CNAME))
+                        throw new InvalidOperationException("Cannot add record: a CNAME record cannot exists with other record types for the same name.");
+
+                    break;
+            }
+
             if (_entries.TryGetValue(type, out IReadOnlyList<DnsResourceRecord> existingRecords))
             {
                 deletedRecords = existingRecords;
@@ -288,7 +309,13 @@ namespace DnsServerCore.Dns.Zones
                 case DnsResourceRecordType.CNAME:
                 case DnsResourceRecordType.DNAME:
                 case DnsResourceRecordType.SOA:
-                    throw new InvalidOperationException("Cannot add record: use SetRecords() for " + record.Type.ToString() + " record");
+                    throw new InvalidOperationException("Cannot add record: use SetRecords() for " + record.Type.ToString() + " record.");
+
+                default:
+                    if (_entries.ContainsKey(DnsResourceRecordType.CNAME))
+                        throw new InvalidOperationException("Cannot add record: a CNAME record cannot exists with other record types for the same name.");
+
+                    break;
             }
 
             List<DnsResourceRecord> added = new List<DnsResourceRecord>();
@@ -300,14 +327,37 @@ namespace DnsServerCore.Dns.Zones
             _entries.AddOrUpdate(record.Type, delegate (DnsResourceRecordType key)
             {
                 added.Add(record);
-                return new DnsResourceRecord[] { record };
+                return [record];
             },
             delegate (DnsResourceRecordType key, IReadOnlyList<DnsResourceRecord> existingRecords)
             {
+                bool rdataFound = false;
+
+                DnsResourceRecordData rdata;
+
+                if (record.Type == DnsResourceRecordType.FWD)
+                {
+                    //use partial FWD for comparison to prevent duplicate FWD records
+                    DnsForwarderRecordData fwd = record.RDATA as DnsForwarderRecordData;
+                    rdata = DnsForwarderRecordData.CreatePartialRecordData(fwd.Protocol, fwd.Forwarder);
+                }
+                else
+                {
+                    rdata = record.RDATA;
+                }
+
                 foreach (DnsResourceRecord existingRecord in existingRecords)
                 {
-                    if (record.RDATA.Equals(existingRecord.RDATA))
-                        return existingRecords;
+                    if (rdata.Equals(existingRecord.RDATA))
+                    {
+                        //same rdata found
+                        if (record.OriginalTtlValue == existingRecord.OriginalTtlValue)
+                            return existingRecords; //exact same record exists
+
+                        //ttl value different
+                        rdataFound = true;
+                        break;
+                    }
                 }
 
                 List<DnsResourceRecord> updatedRecords = new List<DnsResourceRecord>(existingRecords.Count + 1);
@@ -328,11 +378,31 @@ namespace DnsServerCore.Dns.Zones
                     }
                 }
 
-                updatedRecords.Add(record);
+                if (!rdataFound)
+                {
+                    updatedRecords.Add(record);
+                    added.Add(record);
+                }
 
-                added.Add(record);
                 return updatedRecords;
             });
+        }
+
+        #endregion
+
+        #region catalog zones
+
+        protected IEnumerable<KeyValuePair<string, string>> EnumerateCatalogMemberZones(DnsServer dnsServer)
+        {
+            List<string> subDomains = new List<string>();
+            dnsServer.AuthZoneManager.ListSubDomains("zones." + _name, subDomains);
+
+            foreach (string subDomain in subDomains)
+            {
+                IReadOnlyList<DnsResourceRecord> ptrRecords = dnsServer.AuthZoneManager.GetRecords(_name, subDomain + ".zones." + _name, DnsResourceRecordType.PTR);
+                if (ptrRecords.Count > 0)
+                    yield return new KeyValuePair<string, string>((ptrRecords[0].RDATA as DnsPTRRecordData).Domain, ptrRecords[0].Name);
+            }
         }
 
         #endregion
@@ -482,7 +552,12 @@ namespace DnsServerCore.Dns.Zones
         internal IReadOnlyList<DnsResourceRecord> RefreshSignatures()
         {
             if (!_entries.TryGetValue(DnsResourceRecordType.RRSIG, out IReadOnlyList<DnsResourceRecord> rrsigRecords))
+            {
+                if ((_entries.Count == 1) && _entries.TryGetValue(DnsResourceRecordType.NS, out _))
+                    return Array.Empty<DnsResourceRecord>(); //delegation NS records are not signed
+
                 throw new InvalidOperationException();
+            }
 
             List<DnsResourceRecordType> typesToRefresh = new List<DnsResourceRecordType>();
             DateTime utcNow = DateTime.UtcNow;
@@ -491,10 +566,10 @@ namespace DnsServerCore.Dns.Zones
             {
                 DnsRRSIGRecordData rrsig = rrsigRecord.RDATA as DnsRRSIGRecordData;
 
-                uint signatureValidityPeriod = rrsig.SignatureExpirationValue - rrsig.SignatureInceptionValue;
+                uint signatureValidityPeriod = rrsig.SignatureExpiration - rrsig.SignatureInception;
                 uint refreshPeriod = signatureValidityPeriod / 3;
 
-                if (utcNow > DateTime.UnixEpoch.AddSeconds(rrsig.SignatureExpirationValue - refreshPeriod))
+                if (utcNow > DateTime.UnixEpoch.AddSeconds(rrsig.SignatureExpiration - refreshPeriod))
                     typesToRefresh.Add(rrsig.TypeCovered);
             }
 
@@ -511,7 +586,7 @@ namespace DnsServerCore.Dns.Zones
 
         internal virtual IReadOnlyList<DnsResourceRecord> SignRRSet(IReadOnlyList<DnsResourceRecord> records)
         {
-            throw new InvalidOperationException();
+            throw new NotImplementedException();
         }
 
         internal IReadOnlyList<DnsResourceRecord> GetUpdatedNSecRRSet(string nextDomainName, uint ttl)
@@ -521,17 +596,19 @@ namespace DnsServerCore.Dns.Zones
             foreach (KeyValuePair<DnsResourceRecordType, IReadOnlyList<DnsResourceRecord>> entry in _entries)
                 types.Add(entry.Key);
 
-            if (!_entries.ContainsKey(DnsResourceRecordType.NSEC))
+            if (!types.Contains(DnsResourceRecordType.NSEC))
+            {
                 types.Add(DnsResourceRecordType.NSEC);
 
-            if (!_entries.ContainsKey(DnsResourceRecordType.RRSIG))
-                types.Add(DnsResourceRecordType.RRSIG);
+                if (!types.Contains(DnsResourceRecordType.RRSIG))
+                    types.Add(DnsResourceRecordType.RRSIG);
+            }
 
             types.Sort();
 
             DnsNSECRecordData newNSecRecord = new DnsNSECRecordData(nextDomainName, types);
 
-            if (!_entries.TryGetValue(DnsResourceRecordType.NSEC, out IReadOnlyList<DnsResourceRecord> existingRecords) || (existingRecords[0].TtlValue != ttl) || !existingRecords[0].RDATA.Equals(newNSecRecord))
+            if (!_entries.TryGetValue(DnsResourceRecordType.NSEC, out IReadOnlyList<DnsResourceRecord> existingRecords) || (existingRecords[0].TTL != ttl) || !existingRecords[0].RDATA.Equals(newNSecRecord))
                 return new DnsResourceRecord[] { new DnsResourceRecord(_name, DnsResourceRecordType.NSEC, DnsClass.IN, ttl, newNSecRecord) };
 
             return Array.Empty<DnsResourceRecord>();
@@ -539,7 +616,7 @@ namespace DnsServerCore.Dns.Zones
 
         internal IReadOnlyList<DnsResourceRecord> GetUpdatedNSec3RRSet(IReadOnlyList<DnsResourceRecord> newNSec3Records)
         {
-            if (!_entries.TryGetValue(DnsResourceRecordType.NSEC3, out IReadOnlyList<DnsResourceRecord> existingRecords) || (existingRecords[0].TtlValue != newNSec3Records[0].TtlValue) || !existingRecords[0].RDATA.Equals(newNSec3Records[0].RDATA))
+            if (!_entries.TryGetValue(DnsResourceRecordType.NSEC3, out IReadOnlyList<DnsResourceRecord> existingRecords) || (existingRecords[0].TTL != newNSec3Records[0].TTL) || !existingRecords[0].RDATA.Equals(newNSec3Records[0].RDATA))
                 return newNSec3Records;
 
             return Array.Empty<DnsResourceRecord>();
@@ -554,20 +631,13 @@ namespace DnsServerCore.Dns.Zones
                 switch (entry.Key)
                 {
                     case DnsResourceRecordType.NSEC3:
-                    case DnsResourceRecordType.RRSIG:
+                        //rare case when there is a record created at the same name as that of an existing NSEC3
                         continue;
 
                     default:
                         types.Add(entry.Key);
                         break;
                 }
-            }
-
-            if (types.Count > 0)
-            {
-                //zone is not an empty non-terminal (ENT)
-                if (!_entries.ContainsKey(DnsResourceRecordType.RRSIG))
-                    types.Add(DnsResourceRecordType.RRSIG);
             }
 
             types.Sort();
@@ -585,7 +655,7 @@ namespace DnsServerCore.Dns.Zones
                 switch (entry.Key)
                 {
                     case DnsResourceRecordType.NSEC3:
-                    case DnsResourceRecordType.RRSIG:
+                        //rare case when there is a record created at the same name as that of an existing NSEC3
                         continue;
 
                     default:
@@ -596,16 +666,8 @@ namespace DnsServerCore.Dns.Zones
 
             if (_name.Equals(zoneName, StringComparison.OrdinalIgnoreCase))
             {
-                types.Add(DnsResourceRecordType.NSEC3PARAM); //add NSEC3PARAM type to NSEC3 for unsigned zone apex
-
-                if (!_entries.ContainsKey(DnsResourceRecordType.RRSIG))
-                    types.Add(DnsResourceRecordType.RRSIG);
-            }
-            else if (types.Count > 0)
-            {
-                //zone is not an empty non-terminal (ENT)
-                if (!_entries.ContainsKey(DnsResourceRecordType.RRSIG))
-                    types.Add(DnsResourceRecordType.RRSIG);
+                if (!types.Contains(DnsResourceRecordType.NSEC3PARAM))
+                    types.Add(DnsResourceRecordType.NSEC3PARAM); //add NSEC3PARAM type to NSEC3 for unsigned zone apex
             }
 
             types.Sort();
@@ -759,12 +821,35 @@ namespace DnsServerCore.Dns.Zones
 
         public virtual void SetRecords(DnsResourceRecordType type, IReadOnlyList<DnsResourceRecord> records)
         {
+            switch (type)
+            {
+                case DnsResourceRecordType.CNAME:
+                case DnsResourceRecordType.DNAME:
+                case DnsResourceRecordType.APP:
+                    if ((!_entries.IsEmpty) && !_entries.ContainsKey(type))
+                        throw new InvalidOperationException($"Cannot add record: {type} record already exists for the same name.");
+
+                    break;
+
+                case DnsResourceRecordType.NSEC:
+                case DnsResourceRecordType.RRSIG:
+                    break; //ignore
+
+                default:
+                    if (_entries.ContainsKey(DnsResourceRecordType.CNAME))
+                        throw new InvalidOperationException("Cannot add record: a CNAME record cannot exists with other record types for the same name.");
+
+                    break;
+            }
+
             _entries[type] = records;
         }
 
-        public virtual void AddRecord(DnsResourceRecord record)
+        public virtual bool AddRecord(DnsResourceRecord record)
         {
-            AddRecord(record, out _, out _);
+            AddRecord(record, out IReadOnlyList<DnsResourceRecord> addedRecords, out _);
+
+            return addedRecords.Count > 0;
         }
 
         public virtual bool DeleteRecords(DnsResourceRecordType type)
@@ -872,6 +957,21 @@ namespace DnsServerCore.Dns.Zones
                                 if (_entries.TryGetValue(DnsResourceRecordType.ANAME, out IReadOnlyList<DnsResourceRecord> anameRecords))
                                     return FilterDisabledRecords(type, anameRecords);
 
+                                //check for ALIAS
+                                if (_entries.TryGetValue(DnsResourceRecordType.ALIAS, out IReadOnlyList<DnsResourceRecord> aliasRecords))
+                                {
+                                    List<DnsResourceRecord> newAliasRecords = new List<DnsResourceRecord>(aliasRecords.Count);
+
+                                    foreach (DnsResourceRecord aliasRecord in aliasRecords)
+                                    {
+                                        if ((aliasRecord.RDATA is DnsALIASRecordData alias) && (alias.Type == type))
+                                            newAliasRecords.Add(aliasRecord);
+                                    }
+
+                                    if (newAliasRecords.Count > 0)
+                                        return FilterDisabledRecords(type, newAliasRecords);
+                                }
+
                                 break;
                         }
                     }
@@ -879,6 +979,24 @@ namespace DnsServerCore.Dns.Zones
             }
 
             return Array.Empty<DnsResourceRecord>();
+        }
+
+        public IReadOnlyList<DnsResourceRecord> QueryRecordsWildcard(DnsResourceRecordType type, bool dnssecOk, string queryDomain)
+        {
+            IReadOnlyList<DnsResourceRecord> answers = QueryRecords(type, dnssecOk);
+
+            if ((answers.Count > 0) && _name.StartsWith('*') && !_name.Equals(queryDomain, StringComparison.OrdinalIgnoreCase))
+            {
+                //wildcard zone; generate new answer records
+                DnsResourceRecord[] wildcardAnswers = new DnsResourceRecord[answers.Count];
+
+                for (int i = 0; i < answers.Count; i++)
+                    wildcardAnswers[i] = new DnsResourceRecord(queryDomain, answers[i].Type, answers[i].Class, answers[i].TTL, answers[i].RDATA) { Tag = answers[i].Tag };
+
+                answers = wildcardAnswers;
+            }
+
+            return answers;
         }
 
         public IReadOnlyList<DnsResourceRecord> GetRecords(DnsResourceRecordType type)
@@ -896,7 +1014,23 @@ namespace DnsServerCore.Dns.Zones
 
             foreach (DnsResourceRecord record in records)
             {
-                if (record.IsDisabled())
+                if (record.GetAuthGenericRecordInfo().Disabled)
+                    continue;
+
+                return true;
+            }
+
+            return false;
+        }
+
+        public override bool ContainsDNAMERecord()
+        {
+            if (!_entries.TryGetValue(DnsResourceRecordType.DNAME, out IReadOnlyList<DnsResourceRecord> records))
+                return false;
+
+            foreach (DnsResourceRecord record in records)
+            {
+                if (record.GetAuthGenericRecordInfo().Disabled)
                     continue;
 
                 return true;
@@ -908,6 +1042,9 @@ namespace DnsServerCore.Dns.Zones
         #endregion
 
         #region properties
+
+        public IReadOnlyDictionary<DnsResourceRecordType, IReadOnlyList<DnsResourceRecord>> Entries
+        { get { return _entries; } }
 
         public virtual bool Disabled
         {
